@@ -1,347 +1,313 @@
-// Эфир — простой сайт для прямых трансляций.
-// Вести эфир могут до двух ведущих одновременно (по паролю), смотреть — все.
-// Без внешних зависимостей: нужен только Node.js 18+.
+// Variables used by Scriptable.
+// These must be at the very top of the file. Do not edit.
+// icon-color: light-brown; icon-glyph: sf:wand.and.stars;
+// Погода в Лиманке (Одесса) — новогодний виджет для Scriptable
+// Размер: средний или маленький
 
-const http = require('http');
-const path = require('path');
-const crypto = require('crypto');
+const LAT = 46.40, LON = 30.66
+const PLACE = "Лиманка, Одесса"
+const REFRESH_MIN = 15
 
-const PORT = Number(process.env.PORT) || 3000;
-const SITE_TITLE = process.env.SITE_TITLE || 'Мой эфир';
-const MAX_HOSTS = 2;
+const API = "https://api.open-meteo.com/v1/forecast?latitude=" + LAT + "&longitude=" + LON +
+  "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day" +
+  "&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=4&wind_speed_unit=ms"
 
-// Пароль ведущих. Необязательный COHOST_PASSWORD — отдельный пароль для второго ведущего.
-let PASSWORD = process.env.STREAM_PASSWORD || '';
-if (!PASSWORD) {
-  PASSWORD = crypto.randomBytes(6).toString('hex');
-  console.log('\n⚠  Переменная STREAM_PASSWORD не задана.');
-  console.log('   Временный пароль ведущего: ' + PASSWORD + '\n');
-}
-const PASSWORDS = [PASSWORD, process.env.COHOST_PASSWORD].filter(Boolean);
+const fm = FileManager.local()
+const cachePath = fm.joinPath(fm.documentsDirectory(), "limanka-weather.json")
 
-// STUN-серверы работают у большинства. Для зрителей за строгими сетями
-// можно добавить TURN-сервер через переменные окружения.
-const ICE_SERVERS = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
-if (process.env.TURN_URL) {
-  ICE_SERVERS.push({
-    urls: process.env.TURN_URL.split(',').map(s => s.trim()),
-    username: process.env.TURN_USERNAME || '',
-    credential: process.env.TURN_CREDENTIAL || '',
-  });
-}
-
-// Все страницы сайта встроены прямо в этот файл.
-const FILES = {"common.js":"// Общие функции для страниц зрителя и ведущего.\nwindow.Efir = (() => {\n  let token = null;\n  let queue = Promise.resolve();\n\n  async function post(url, body) {\n    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });\n    let j = {};\n    try { j = await r.json(); } catch {}\n    return { ok: r.ok, status: r.status, ...j };\n  }\n\n  // Сообщения отправляются строго по очереди, чтобы offer не обогнал кандидатов.\n  function signal(to, data) {\n    const t = token;\n    queue = queue.then(() => post('/api/signal', { token: t, to, data })).catch(() => {});\n    return queue;\n  }\n\n  function connect(params, on) {\n    const es = new EventSource('/api/events?' + new URLSearchParams(params));\n    es.addEventListener('hello', e => { const d = JSON.parse(e.data); token = d.token; on.hello && on.hello(d); });\n    for (const k of ['status', 'signal', 'viewer-joined', 'viewer-left', 'viewers', 'replaced', 'full', 'chat', 'chat-history', 'chat-delete', 'pin', 'react', 'poll', 'disco']) {\n      es.addEventListener(k, e => on[k] && on[k](JSON.parse(e.data)));\n    }\n    es.onerror = () => on.error && on.error(es);\n    return es;\n  }\n\n  function duration(since) {\n    if (!since) return '';\n    const s = Math.max(0, Math.floor((Date.now() - since) / 1000));\n    const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = s % 60;\n    const p = n => String(n).padStart(2, '0');\n    return (h ? h + ':' + p(m) : m) + ':' + p(sec);\n  }\n\n  function plural(n, one, few, many) {\n    const a = n % 10, b = n % 100;\n    if (a === 1 && b !== 11) return one;\n    if (a >= 2 && a \u003c= 4 && (b \u003c 12 || b > 14)) return few;\n    return many;\n  }\n\n  // ---------- видео ----------\n  // Каждое видеосоединение — односторонее: ведущий отправляет, другой участник принимает.\n  // Сообщения помечены side: 'send' (от отправителя) или 'recv' (от получателя),\n  // чтобы два ведущих могли одновременно и отправлять, и принимать видео друг друга.\n  let ice = [];\n  const setIce = x => { ice = x || []; };\n\n  // Приём видео от ведущих. onStream(hostId, mainStream, pipStream), onState(hostId, state), onGone(hostId)\n  function receiver({ onStream, onState, onGone }) {\n    const pcs = new Map();\n    const retry = new Map();\n    function close(id) {\n      const p = pcs.get(id);\n      clearTimeout(retry.get(id));\n      if (p) { p.pc.ontrack = p.pc.onicecandidate = p.pc.onconnectionstatechange = null; p.pc.close(); pcs.delete(id); onGone && onGone(id); }\n    }\n    async function offer(from, sdp) {\n      close(from);\n      const pc = new RTCPeerConnection({ iceServers: ice });\n      const p = { pc, pending: [] };\n      pcs.set(from, p);\n      // Дорожки приходят в порядке SLOTS: звук и главное видео — в один поток, лицо — в другой.\n      const main = new MediaStream(), pip = new MediaStream();\n      pc.ontrack = e => {\n        const slot = SLOTS[pc.getTransceivers().indexOf(e.transceiver)];\n        (slot && slot.key === 'pip' ? pip : main).addTrack(e.track);\n        onStream(from, main, pip);\n      };\n      pc.onicecandidate = e => { if (e.candidate) signal(from, { side: 'recv', type: 'candidate', candidate: e.candidate }); };\n      pc.onconnectionstatechange = () => {\n        const s = pc.connectionState;\n        onState && onState(from, s);\n        if (s === 'failed' || s === 'disconnected') {\n          clearTimeout(retry.get(from));\n          retry.set(from, setTimeout(() => { if (pcs.get(from) === p) signal(from, { side: 'recv', type: 'request' }); }, s === 'failed' ? 500 : 4000));\n        }\n      };\n      await pc.setRemoteDescription(sdp);\n      for (const c of p.pending) await pc.addIceCandidate(c).catch(() => {});\n      p.pending = [];\n      await pc.setLocalDescription(await pc.createAnswer());\n      signal(from, { side: 'recv', type: 'answer', sdp: pc.localDescription });\n    }\n    function handle(from, data) {\n      if (data.type === 'offer') return offer(from, data.sdp).catch(e => console.error(e));\n      if (data.type === 'candidate') {\n        const p = pcs.get(from);\n        if (p && p.pc.remoteDescription) p.pc.addIceCandidate(data.candidate).catch(() => {});\n        else if (p) p.pending.push(data.candidate);\n      }\n    }\n    return { handle, close, closeAll: () => [...pcs.keys()].forEach(close), ids: () => [...pcs.keys()], state: id => pcs.get(id) && pcs.get(id).pc.connectionState };\n  }\n\n  // Отправка своего видео всем. getStream() возвращает текущий поток камеры.\n  // Всегда три дорожки в одном порядке: звук, главное видео (камера или экран), окошко с лицом.\n  // Так получатель знает, какая дорожка что, а смена источника не требует переподключения.\n  const SLOTS = [\n    { key: 'audio', kind: 'audio' },\n    { key: 'main', kind: 'video', maxBitrate: 1500000 },\n    { key: 'pip', kind: 'video', maxBitrate: 350000 },\n  ];\n\n  // getTracks() возвращает { audio, main, pip } — текущие дорожки ведущего (любая может быть null).\n  function sender(getTracks, onChange) {\n    const pcs = new Map();\n    async function add(id) {\n      const tracks = getTracks();\n      if (!tracks || !tracks.main) return;\n      drop(id);\n      const pc = new RTCPeerConnection({ iceServers: ice });\n      const p = { pc, pending: [] };\n      pcs.set(id, p);\n      for (const slot of SLOTS) {\n        const init = { direction: 'sendonly' };\n        if (slot.maxBitrate) init.sendEncodings = [{ maxBitrate: slot.maxBitrate }];\n        pc.addTransceiver(tracks[slot.key] || slot.kind, init);\n      }\n      pc.onicecandidate = e => { if (e.candidate) signal(id, { side: 'send', type: 'candidate', candidate: e.candidate }); };\n      pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed' && pcs.get(id) === p) drop(id); onChange && onChange(); };\n      await pc.setLocalDescription(await pc.createOffer());\n      signal(id, { side: 'send', type: 'offer', sdp: pc.localDescription });\n      onChange && onChange();\n    }\n    function drop(id) { const p = pcs.get(id); if (p) { p.pc.onconnectionstatechange = null; p.pc.close(); pcs.delete(id); onChange && onChange(); } }\n    async function handle(from, data, live) {\n      if (data.type === 'request') { if (live) add(from); return; }\n      const p = pcs.get(from); if (!p) return;\n      if (data.type === 'answer') {\n        await p.pc.setRemoteDescription(data.sdp).catch(() => {});\n        for (const c of p.pending) await p.pc.addIceCandidate(c).catch(() => {});\n        p.pending = [];\n      } else if (data.type === 'candidate') {\n        if (p.pc.remoteDescription) p.pc.addIceCandidate(data.candidate).catch(() => {});\n        else p.pending.push(data.candidate);\n      }\n    }\n    function replaceTracks(tracks) {\n      for (const { pc } of pcs.values()) {\n        pc.getTransceivers().forEach((tr, i) => { if (SLOTS[i]) tr.sender.replaceTrack(tracks[SLOTS[i].key] || null).catch(() => {}); });\n      }\n    }\n    return { add, drop, handle, replaceTracks, dropAll: () => [...pcs.keys()].forEach(drop), connected: () => [...pcs.values()].filter(p => p.pc.connectionState === 'connected').length };\n  }\n\n  // ---------- чат ----------\n  // root — элемент .chat; host — true в студии (может удалять сообщения).\n  function chat(root, { host = false } = {}) {\n    const $ = s => root.querySelector(s);\n    const list = $('.chat-list'), empty = $('.chat-empty'), form = $('.chat-form'), input = $('.chat-text'), hint = $('.chat-hint');\n    const nameRow = $('.chat-name-row'), nameInput = $('.chat-name'), meRow = $('.chat-me');\n    const store = { get: k => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch {} } };\n    let name = host ? '' : (store.get('efir-name') || '');\n\n    function renderName() {\n      if (host) return;\n      nameRow.hidden = !!name; meRow.hidden = !name;\n      if (name) meRow.querySelector('b').textContent = name;\n    }\n    renderName();\n    if (meRow) meRow.querySelector('button').onclick = () => { nameInput.value = name; name = ''; renderName(); nameInput.focus(); };\n\n    const nearBottom = () => list.scrollHeight - list.scrollTop - list.clientHeight \u003c 60;\n    const time = t => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });\n\n    function add(m, scroll = true) {\n      const stick = nearBottom();\n      const li = document.createElement('li');\n      li.dataset.id = m.id;\n      if (m.host) li.className = 'host';\n      const who = document.createElement('b');\n      who.textContent = m.host ? '🎙 ' + (m.name || 'Ведущий') : m.name;\n      if (m.host) who.title = 'Ведущий'; else who.style.color = nameColor(m.name);\n      const when = document.createElement('time'); when.textContent = time(m.t);\n      const txt = document.createElement('span'); txt.textContent = m.text;\n      li.append(who, when, txt);\n      if (host) {\n        const tools = document.createElement('span'); tools.className = 'chat-tools';\n        const pinBtn = document.createElement('button');\n        pinBtn.type = 'button'; pinBtn.textContent = '📌'; pinBtn.title = 'Закрепить'; pinBtn.setAttribute('aria-label', 'Закрепить сообщение');\n        pinBtn.onclick = () => post('/api/pin', { token, id: m.id });\n        const del = document.createElement('button');\n        del.type = 'button'; del.textContent = '×'; del.title = 'Удалить'; del.setAttribute('aria-label', 'Удалить сообщение');\n        del.onclick = () => post('/api/chat-delete', { token, id: m.id });\n        tools.append(pinBtn, del);\n        li.append(tools);\n      }\n      list.append(li);\n      while (list.children.length > 150) list.firstChild.remove();\n      empty.hidden = true;\n      if (scroll && (stick || m.mine)) list.scrollTop = list.scrollHeight;\n    }\n\n    form.onsubmit = async e => {\n      e.preventDefault();\n      if (!host && !name) {\n        const n = nameInput.value.trim();\n        if (!n) { hint.textContent = 'Сначала напишите своё имя'; nameInput.focus(); return; }\n        name = n.slice(0, 30); store.set('efir-name', name); renderName();\n      }\n      const text = input.value.trim();\n      if (!text) { input.focus(); return; }\n      if (!token) { hint.textContent = 'Подключаемся, попробуйте через секунду'; return; }\n      hint.textContent = '';\n      const r = await post('/api/chat', { token, text, name }).catch(() => ({ ok: false, error: 'Нет связи' }));\n      if (r.ok) { input.value = ''; list.scrollTop = list.scrollHeight; }\n      else hint.textContent = r.error || 'Не отправилось';\n    };\n\n    return {\n      history({ items }) { list.textContent = ''; empty.hidden = items.length > 0; items.forEach(m => add(m, false)); list.scrollTop = list.scrollHeight; },\n      add(m) { add(m); },\n      remove({ id }) { const li = list.querySelector(`li[data-id=\"${Number(id)}\"]`); if (li) li.remove(); empty.hidden = list.children.length > 0; },\n      pin({ pin }) {\n        const box = $('.chat-pin');\n        box.hidden = !pin;\n        if (!pin) return;\n        const b = box.querySelector('b');\n        b.textContent = pin.host ? '🎙 ' + (pin.name || 'Ведущий') : pin.name;\n        b.style.color = pin.host ? '' : nameColor(pin.name);\n        box.querySelector('.pin-text').textContent = pin.text;\n        const un = box.querySelector('.unpin');\n        un.hidden = !host;\n        un.onclick = () => post('/api/pin', { token, id: null });\n      },\n    };\n  }\n\n  // Цвет ника — как в Twitch: у одного имени всегда один цвет.\n  const NAME_COLORS = ['#ff8a7a', '#ffb547', '#f2dc5d', '#6ee07a', '#4fd1c5', '#6cb6ff', '#b18cff', '#ff7ad9'];\n  function nameColor(n) { let h = 0; for (const ch of String(n)) h = (h * 31 + ch.codePointAt(0)) >>> 0; return NAME_COLORS[h % NAME_COLORS.length]; }\n\n  // ---------- реакции ----------\n  // layer — прозрачный слой поверх видео, где летят эмодзи.\n  function reactions(layer) {\n    let alive = 0;\n    function spawn(e) {\n      if (alive > 40 || document.hidden) return;\n      const s = document.createElement('span');\n      s.className = 'fl'; s.textContent = e;\n      s.style.right = (6 + Math.random() * 14) + '%';\n      s.style.setProperty('--dx', (Math.random() * 60 - 30).toFixed(0) + 'px');\n      s.style.fontSize = (26 + Math.random() * 14).toFixed(0) + 'px';\n      layer.append(s); alive++;\n      setTimeout(() => { s.remove(); alive--; }, 2700);\n    }\n    function burst(x, y) {\n      const s = document.createElement('span');\n      s.className = 'fl-big'; s.textContent = '❤️';\n      s.style.left = x + 'px'; s.style.top = y + 'px';\n      layer.append(s);\n      setTimeout(() => s.remove(), 900);\n    }\n    function play({ items }) { items.forEach((e, i) => setTimeout(() => spawn(e), i * 70 + Math.random() * 60)); }\n    const send = e => post('/api/react', { token, e }).catch(() => {});\n    return { spawn, burst, play, send };\n  }\n\n  // ---------- опросы ----------\n  // root — контейнер карточки опроса; host — показывать кнопки управления.\n  function poll(root, { host = false } = {}) {\n    const store = { get: k => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch {} } };\n    let voter = store.get('efir-voter');\n    if (!voter) { voter = Math.random().toString(36).slice(2) + Date.now().toString(36); store.set('efir-voter', voter); }\n    let state = null;\n    const myVote = id => { const v = (store.get('efir-voted') || '').split(':'); return Number(v[0]) === id ? Number(v[1]) : null; };\n\n    function render() {\n      root.hidden = !state;\n      root.textContent = '';\n      if (!state) return;\n      const mine = myVote(state.id);\n      const showResults = host || !state.open || mine != null;\n      const head = document.createElement('div'); head.className = 'poll-head';\n      const label = document.createElement('span'); label.className = 'poll-label' + (state.open ? ' on' : '');\n      label.textContent = state.open ? 'Опрос' : 'Итоги опроса';\n      const total = document.createElement('span'); total.className = 'poll-total';\n      total.textContent = state.total + ' ' + plural(state.total, 'голос', 'голоса', 'голосов');\n      head.append(label, total);\n      const q = document.createElement('h4'); q.textContent = state.q;\n      const opts = document.createElement('div'); opts.className = 'poll-opts';\n      const max = Math.max(...state.options.map(o => o.n));\n      state.options.forEach((o, i) => {\n        const pct = state.total ? Math.round(o.n / state.total * 100) : 0;\n        const b = document.createElement(showResults ? 'div' : 'button');\n        b.className = 'poll-opt' + (showResults ? ' res' : '') + (mine === i ? ' mine' : '') + (showResults && !state.open && o.n === max && max > 0 ? ' win' : '');\n        if (!showResults) { b.type = 'button'; b.onclick = () => vote(i); }\n        const bar = document.createElement('i'); bar.style.width = (showResults ? pct : 0) + '%';\n        const t = document.createElement('span'); t.textContent = o.t;\n        b.append(bar, t);\n        if (showResults) { const n = document.createElement('b'); n.textContent = pct + '%'; b.append(n); }\n        opts.append(b);\n      });\n      root.append(head, q, opts);\n      if (host) {\n        const row = document.createElement('div'); row.className = 'poll-actions';\n        const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'btn';\n        if (state.open) { btn.textContent = 'Завершить опрос'; btn.onclick = () => post('/api/poll-end', { token }); }\n        else { btn.textContent = 'Убрать опрос'; btn.onclick = () => post('/api/poll-clear', { token }); }\n        row.append(btn); root.append(row);\n      }\n    }\n    async function vote(i) {\n      store.set('efir-voted', state.id + ':' + i);\n      render();\n      const r = await post('/api/vote', { token, poll: state.id, i, voter }).catch(() => ({ ok: false }));\n      if (!r.ok) { store.set('efir-voted', ''); render(); }\n    }\n    return { update({ poll }) { state = poll; render(); }, get active() { return !!state; } };\n  }\n\n  // ---------- дискотека: огни вокруг видео ----------\n  function setDisco(on) {\n    let layer = document.querySelector('.disco-lights');\n    if (on && !layer) {\n      layer = document.createElement('div');\n      layer.className = 'disco-lights'; layer.setAttribute('aria-hidden', 'true');\n      for (let i = 0; i \u003c 6; i++) layer.append(document.createElement('i'));\n      const ball = document.createElement('span'); ball.className = 'ball'; ball.textContent = '🪩';\n      layer.append(ball);\n      document.body.prepend(layer);\n    }\n    document.body.classList.toggle('disco', !!on);\n  }\n\n  return { post, signal, connect, duration, plural, chat, reactions, poll, receiver, sender, setIce, setDisco, get token() { return token; } };\n})();\n","index.html":"\u003c!DOCTYPE html>\n\u003chtml lang=\"ru\">\n\u003chead>\n\u003cmeta charset=\"utf-8\">\n\u003cmeta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\u003ctitle>{{TITLE}}\u003c/title>\n\u003clink rel=\"preconnect\" href=\"https://fonts.googleapis.com\">\n\u003clink href=\"https://fonts.googleapis.com/css2?family=Unbounded:wght@600;700&display=swap\" rel=\"stylesheet\">\n\u003clink rel=\"icon\" href=\"/logo.svg\" type=\"image/svg+xml\">\n\u003clink rel=\"apple-touch-icon\" href=\"/logo.svg\">\n\u003cmeta name=\"theme-color\" content=\"#0c0c10\">\n\u003clink rel=\"stylesheet\" href=\"/style.css\">\n\u003c/head>\n\u003cbody>\n\u003cheader class=\"top\">\n  \u003ch1 class=\"brand\">\u003csvg class=\"logo\" viewBox=\"0 0 120 120\" aria-hidden=\"true\">\u003cpath d=\"M36 18 H84 A22 22 0 0 1 106 40 V66 A22 22 0 0 1 84 88 H52 L30 104 L33 88 A22 22 0 0 1 14 66 V40 A22 22 0 0 1 36 18 Z\" fill=\"#ff3b30\"/>\u003cpath d=\"M51 39 L77 53 L51 67 Z\" fill=\"#fff\" stroke=\"#fff\" stroke-width=\"6\" stroke-linejoin=\"round\"/>\u003c/svg>{{TITLE}}\u003c/h1>\n  \u003cspan class=\"spacer\">\u003c/span>\n  \u003cspan class=\"count\" id=\"count\">\u003c/span>\n  \u003cspan class=\"badge\" id=\"badge\">\u003ci>\u003c/i>\u003cspan id=\"badgeText\">Не в эфире\u003c/span>\u003c/span>\n\u003c/header>\n\n\u003cmain class=\"watch\">\n  \u003cdiv>\n    \u003cdiv class=\"stage\" id=\"stage\">\n      \u003cdiv class=\"tiles\" id=\"tiles\" data-n=\"0\">\u003c/div>\n      \u003cdiv class=\"floaters\" id=\"floaters\" aria-hidden=\"true\">\u003c/div>\n      \u003cdiv class=\"cover\" id=\"cover\">\n        \u003cdiv class=\"beacon\" id=\"beacon\">\u003c/div>\n        \u003ch2 id=\"coverTitle\">Подключаемся…\u003c/h2>\n        \u003cp id=\"coverText\">\u003c/p>\n      \u003c/div>\n      \u003cdiv class=\"overlay\">\n        \u003cbutton class=\"btn glass\" id=\"unmute\" hidden>🔊 Включить звук\u003c/button>\n        \u003cbutton class=\"btn glass\" id=\"full\" hidden aria-label=\"Во весь экран\">⛶\u003c/button>\n      \u003c/div>\n    \u003c/div>\n    \u003cdiv class=\"react-bar\" id=\"reactBar\">\n      \u003cdiv class=\"react-btns\" role=\"group\" aria-label=\"Реакции\">\n        \u003cbutton type=\"button\" data-e=\"❤️\" aria-label=\"Сердце\">❤️\u003c/button>\n        \u003cbutton type=\"button\" data-e=\"🔥\" aria-label=\"Огонь\">🔥\u003c/button>\n        \u003cbutton type=\"button\" data-e=\"😂\" aria-label=\"Смех\">😂\u003c/button>\n        \u003cbutton type=\"button\" data-e=\"👏\" aria-label=\"Аплодисменты\">👏\u003c/button>\n        \u003cbutton type=\"button\" data-e=\"😮\" aria-label=\"Удивление\">😮\u003c/button>\n        \u003cbutton type=\"button\" data-e=\"🎉\" aria-label=\"Праздник\">🎉\u003c/button>\n      \u003c/div>\n      \u003cspan class=\"likes\" id=\"likes\" title=\"Реакций за эфир\">❤️ 0\u003c/span>\n    \u003c/div>\n    \u003cp class=\"note\" id=\"note\">Оставьте страницу открытой — когда начнётся эфир, он включится сам.\u003c/p>\n    \u003cp class=\"note tip\" id=\"tip\" hidden>Дважды нажмите на видео, чтобы поставить ❤️\u003c/p>\n    \u003csection class=\"poll\" id=\"poll\" hidden aria-live=\"polite\">\u003c/section>\n  \u003c/div>\n\n  \u003csection class=\"chat\" id=\"chat\" aria-label=\"Чат\">\n    \u003ch3 class=\"chat-head\">Чат\u003c/h3>\n    \u003cdiv class=\"chat-pin\" hidden>\u003cspan aria-hidden=\"true\">📌\u003c/span>\u003cdiv>\u003cb>\u003c/b>\u003cspan class=\"pin-text\">\u003c/span>\u003c/div>\u003cbutton type=\"button\" class=\"unpin\" aria-label=\"Открепить\" hidden>×\u003c/button>\u003c/div>\n    \u003col class=\"chat-list\" aria-live=\"polite\">\u003c/ol>\n    \u003cp class=\"chat-empty\">Пока тихо. Напишите первым!\u003c/p>\n    \u003cform class=\"chat-form\" autocomplete=\"off\">\n      \u003cdiv class=\"chat-name-row\">\u003cinput class=\"chat-name\" maxlength=\"30\" placeholder=\"Ваше имя\" aria-label=\"Ваше имя\">\u003c/div>\n      \u003cp class=\"chat-me\" hidden>Вы пишете как \u003cb>\u003c/b> · \u003cbutton type=\"button\" class=\"linkbtn\">изменить\u003c/button>\u003c/p>\n      \u003cdiv class=\"chat-row\">\n        \u003cinput class=\"chat-text\" maxlength=\"300\" placeholder=\"Сообщение\" aria-label=\"Сообщение\" enterkeyhint=\"send\">\n        \u003cbutton class=\"btn red\" type=\"submit\" aria-label=\"Отправить\">➤\u003c/button>\n      \u003c/div>\n      \u003cp class=\"chat-hint\" role=\"status\">\u003c/p>\n    \u003c/form>\n  \u003c/section>\n\u003c/main>\n\n\u003cfooter>\u003ca href=\"/studio\">Для ведущего\u003c/a>\u003c/footer>\n\n\u003cscript src=\"/common.js\">\u003c/script>\n\u003cscript>\n{\n  const $ = id => document.getElementById(id);\n  const tiles = new Map(); // hostId -> { el, video, tag, ok }\n  let live = false, since = null, hostsInfo = [], muted = true, online = false, discoOn = false;\n\n  function tile(id) {\n    let t = tiles.get(id);\n    if (t) return t;\n    const el = document.createElement('div'); el.className = 'tile';\n    const video = document.createElement('video'); video.autoplay = true; video.playsInline = true; video.muted = muted;\n    const tag = document.createElement('span'); tag.className = 'tag';\n    const pip = document.createElement('video'); pip.className = 'pipcam'; pip.autoplay = true; pip.playsInline = true; pip.muted = true; pip.hidden = true;\n    el.append(video, pip, tag);\n    $('tiles').append(el);\n    t = { el, video, pip, tag, ok: false };\n    tiles.set(id, t);\n    names();\n    return t;\n  }\n  function removeTile(id) { const t = tiles.get(id); if (t) { t.video.srcObject = null; t.el.remove(); tiles.delete(id); } names(); }\n\n  function names() {\n    $('tiles').dataset.n = tiles.size;\n    // Порядок плиток у всех зрителей одинаковый — в порядке входа ведущих в студию.\n    const order = id => { const i = hostsInfo.findIndex(h => h.id === id); return i \u003c 0 ? 99 : i; };\n    [...tiles.entries()].sort((a, b) => order(a[0]) - order(b[0])).forEach(([, t]) => $('tiles').append(t.el));\n    for (const [id, t] of tiles) {\n      const h = hostsInfo.find(x => x.id === id);\n      t.tag.textContent = h && h.name ? h.name : '';\n      t.tag.hidden = !t.tag.textContent || tiles.size \u003c 2;\n      const showPip = !!(h && h.pip && t.pip.srcObject && t.pip.srcObject.getVideoTracks().length);\n      if (t.pip.hidden === showPip) { t.pip.hidden = !showPip; if (showPip) t.pip.play().catch(() => {}); }\n    }\n  }\n\n  function refresh() {\n    const ok = [...tiles.values()].some(t => t.ok);\n    $('cover').hidden = ok;\n    $('unmute').hidden = !ok || !muted;\n    $('unmute').textContent = discoOn ? '🔊 Включить звук — дискотека!' : '🔊 Включить звук';\n    $('unmute').classList.toggle('hot', discoOn);\n    $('full').hidden = !ok;\n    $('note').hidden = live;\n    $('tip').hidden = !ok;\n    if (ok) return;\n    let title, text, on = false;\n    if (!online && !live) { title = 'Нет связи с сайтом'; text = 'Пробуем подключиться снова…'; }\n    else if (!live) { title = 'Сейчас не в эфире'; text = 'Эфир включится здесь автоматически, как только начнётся.'; }\n    else { title = 'Эфир начался'; text = 'Подключаем видео…'; on = true; }\n    $('coverTitle').textContent = title; $('coverText').textContent = text;\n    $('beacon').classList.toggle('on', on);\n  }\n\n  function render() {\n    $('badge').classList.toggle('on', live);\n    $('badgeText').textContent = live ? 'В эфире ' + Efir.duration(since) : 'Не в эфире';\n  }\n  setInterval(render, 1000);\n\n  const rx = Efir.receiver({\n    onStream(id, stream, pipStream) {\n      const t = tile(id);\n      if (t.video.srcObject !== stream) t.video.srcObject = stream;\n      if (t.pip.srcObject !== pipStream) t.pip.srcObject = pipStream;\n      t.video.play().catch(() => {});\n      names();\n    },\n    onState(id, s) { const t = tiles.get(id); if (t) t.ok = s === 'connected'; refresh(); },\n    onGone(id) { removeTile(id); refresh(); },\n  });\n\n  const chat = Efir.chat($('chat'));\n  const fx = Efir.reactions($('floaters'));\n  const poll = Efir.poll($('poll'));\n  let likes = 0;\n  const showLikes = n => { likes = Math.max(likes, n || 0); $('likes').textContent = '❤️ ' + likes.toLocaleString('ru-RU'); };\n\n  // Кнопки реакций\n  document.querySelectorAll('#reactBar [data-e]').forEach(b => b.onclick = () => { fx.send(b.dataset.e); b.classList.remove('pop'); void b.offsetWidth; b.classList.add('pop'); });\n\n  // Двойной тап по видео — большое сердце, как в TikTok\n  let lastTap = 0, lastX = 0, lastY = 0;\n  $('stage').addEventListener('pointerup', e => {\n    if (e.target.closest('button')) return;\n    const r = $('stage').getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top, now = Date.now();\n    if (now - lastTap \u003c 320 && Math.hypot(x - lastX, y - lastY) \u003c 50) { fx.burst(x, y); fx.send('❤️'); lastTap = 0; }\n    else { lastTap = now; lastX = x; lastY = y; }\n  });\n  $('stage').addEventListener('dblclick', e => e.preventDefault());\n\n  Efir.connect({ role: 'viewer' }, {\n    hello(d) { Efir.setIce(d.iceServers); online = true; refresh(); },\n    'chat-history': d => chat.history(d),\n    chat: m => chat.add(m),\n    'chat-delete': d => chat.remove(d),\n    pin: d => chat.pin(d),\n    react: d => { fx.play(d); showLikes(d.likes); },\n    poll: d => poll.update(d),\n    disco: d => { discoOn = !!d.on; Efir.setDisco(discoOn); refresh(); },\n    status(s) {\n      online = true;\n      if (s.live && !live) likes = 0;\n      showLikes(s.likes);\n      live = s.live; since = s.since; hostsInfo = s.hosts || [];\n      const liveIds = new Set(hostsInfo.filter(h => h.live).map(h => h.id));\n      for (const id of rx.ids()) if (!liveIds.has(id)) rx.close(id);\n      const n = s.viewers;\n      $('count').textContent = live ? n + ' ' + Efir.plural(n, 'зритель', 'зрителя', 'зрителей') : '';\n      names(); refresh(); render();\n    },\n    signal({ from, data }) { if (data && data.side === 'send') rx.handle(from, data); },\n    error() { online = false; refresh(); },\n  });\n\n  $('unmute').onclick = () => {\n    muted = false;\n    for (const t of tiles.values()) { t.video.muted = false; t.video.play().catch(() => {}); }\n    refresh();\n  };\n  $('full').onclick = () => {\n    const el = $('stage');\n    const first = [...tiles.values()][0];\n    if (document.fullscreenElement) document.exitFullscreen();\n    else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});\n    else if (first && first.video.webkitEnterFullscreen) first.video.webkitEnterFullscreen();\n  };\n  refresh();\n}\n\u003c/script>\n\u003c/body>\n\u003c/html>\n","logo.svg":"\u003csvg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 120 120\">\u003cpath d=\"M36 18 H84 A22 22 0 0 1 106 40 V66 A22 22 0 0 1 84 88 H52 L30 104 L33 88 A22 22 0 0 1 14 66 V40 A22 22 0 0 1 36 18 Z\" fill=\"#ff3b30\"/>\u003cpath d=\"M51 39 L77 53 L51 67 Z\" fill=\"#fff\" stroke=\"#fff\" stroke-width=\"6\" stroke-linejoin=\"round\"/>\u003c/svg>\n","studio.html":"\u003c!DOCTYPE html>\n\u003chtml lang=\"ru\">\n\u003chead>\n\u003cmeta charset=\"utf-8\">\n\u003cmeta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\u003cmeta name=\"robots\" content=\"noindex\">\n\u003ctitle>Студия — {{TITLE}}\u003c/title>\n\u003clink rel=\"preconnect\" href=\"https://fonts.googleapis.com\">\n\u003clink href=\"https://fonts.googleapis.com/css2?family=Unbounded:wght@600;700&display=swap\" rel=\"stylesheet\">\n\u003clink rel=\"icon\" href=\"/logo.svg\" type=\"image/svg+xml\">\n\u003cmeta name=\"theme-color\" content=\"#0c0c10\">\n\u003clink rel=\"stylesheet\" href=\"/style.css\">\n\u003c/head>\n\u003cbody>\n\u003cheader class=\"top\">\n  \u003ch1 class=\"brand\">\u003csvg class=\"logo\" viewBox=\"0 0 120 120\" aria-hidden=\"true\">\u003cpath d=\"M36 18 H84 A22 22 0 0 1 106 40 V66 A22 22 0 0 1 84 88 H52 L30 104 L33 88 A22 22 0 0 1 14 66 V40 A22 22 0 0 1 36 18 Z\" fill=\"#ff3b30\"/>\u003cpath d=\"M51 39 L77 53 L51 67 Z\" fill=\"#fff\" stroke=\"#fff\" stroke-width=\"6\" stroke-linejoin=\"round\"/>\u003c/svg>Студия\u003c/h1>\n  \u003cspan class=\"spacer\">\u003c/span>\n  \u003cspan class=\"badge\" id=\"badge\">\u003ci>\u003c/i>\u003cspan id=\"badgeText\">Не в эфире\u003c/span>\u003c/span>\n\u003c/header>\n\n\u003cform class=\"login\" id=\"login\" hidden>\n  \u003ch2>Вход для ведущего\u003c/h2>\n  \u003cinput id=\"pass\" type=\"password\" autocomplete=\"current-password\" placeholder=\"Пароль\" required>\n  \u003cbutton class=\"btn red big\" type=\"submit\">Войти\u003c/button>\n  \u003cp class=\"err\" id=\"loginErr\">\u003c/p>\n  \u003ca href=\"/\" class=\"note\">← На страницу эфира\u003c/a>\n\u003c/form>\n\n\u003cmain id=\"app\" hidden>\n  \u003cp class=\"banner\" id=\"banner\" hidden>\u003c/p>\n  \u003cdiv class=\"studio\">\n    \u003cdiv class=\"s-preview\">\n      \u003cdiv class=\"stage\">\n        \u003cdiv class=\"tiles\" id=\"tiles\" data-n=\"1\">\n          \u003cdiv class=\"tile\" id=\"meTile\">\n            \u003cvideo id=\"preview\" autoplay playsinline muted>\u003c/video>\n            \u003cvideo id=\"mePip\" class=\"pipcam mirror\" autoplay playsinline muted hidden>\u003c/video>\n            \u003cspan class=\"tag\" id=\"meTag\" hidden>Вы\u003c/span>\n            \u003cdiv class=\"cover\" id=\"cover\">\n              \u003cdiv class=\"beacon\">\u003c/div>\n              \u003ch2>Камера выключена\u003c/h2>\n              \u003cp id=\"camErr\">Выберите источник справа — вы увидите себя здесь до начала эфира.\u003c/p>\n            \u003c/div>\n          \u003c/div>\n        \u003c/div>\n        \u003cdiv class=\"floaters\" id=\"floaters\" aria-hidden=\"true\">\u003c/div>\n        \u003cdiv class=\"overlay\">\n          \u003cbutton class=\"btn glass\" id=\"coUnmute\" hidden>🔊 Звук соведущего\u003c/button>\n        \u003c/div>\n      \u003c/div>\n      \u003cp class=\"note\" id=\"previewNote\">Зрители видят то же, что и вы здесь. Пока эфир идёт, не закрывайте и не сворачивайте эту вкладку.\u003c/p>\n    \u003c/div>\n\n    \u003csection class=\"chat s-chat\" id=\"chat\" aria-label=\"Чат\">\n      \u003ch3 class=\"chat-head\">Чат со зрителями\u003c/h3>\n      \u003cdiv class=\"chat-pin\" hidden>\u003cspan aria-hidden=\"true\">📌\u003c/span>\u003cdiv>\u003cb>\u003c/b>\u003cspan class=\"pin-text\">\u003c/span>\u003c/div>\u003cbutton type=\"button\" class=\"unpin\" aria-label=\"Открепить\" hidden>×\u003c/button>\u003c/div>\n      \u003col class=\"chat-list\" aria-live=\"polite\">\u003c/ol>\n      \u003cp class=\"chat-empty\">Сообщений пока нет. Зрители смогут писать здесь, а вы — отвечать. У каждого сообщения есть 📌 — закрепить его сверху у всех, и × — удалить.\u003c/p>\n      \u003cform class=\"chat-form\" autocomplete=\"off\">\n        \u003cdiv class=\"chat-row\">\n          \u003cinput class=\"chat-text\" maxlength=\"300\" placeholder=\"Ответить зрителям\" aria-label=\"Сообщение\" enterkeyhint=\"send\">\n          \u003cbutton class=\"btn red\" type=\"submit\" aria-label=\"Отправить\">➤\u003c/button>\n        \u003c/div>\n        \u003cp class=\"chat-hint\" role=\"status\">\u003c/p>\n      \u003c/form>\n    \u003c/section>\n\n    \u003caside class=\"panel s-panel\">\n      \u003cdiv class=\"row\">\n        \u003ch3>Ваше имя\u003c/h3>\n        \u003cinput class=\"field\" id=\"myName\" maxlength=\"30\" placeholder=\"Например, Аня\" autocomplete=\"off\">\n        \u003cp class=\"small\">Видно зрителям под вашей камерой и в чате.\u003c/p>\n      \u003c/div>\n\n      \u003cdiv class=\"row\">\n        \u003ch3>Источник\u003c/h3>\n        \u003cdiv class=\"seg\" id=\"src\">\n          \u003cbutton class=\"btn\" type=\"button\" data-src=\"user\" aria-pressed=\"false\">Камера\u003c/button>\n          \u003cbutton class=\"btn\" type=\"button\" data-src=\"environment\" aria-pressed=\"false\">Задняя\u003c/button>\n          \u003cbutton class=\"btn\" type=\"button\" data-src=\"screen\" aria-pressed=\"false\">Экран\u003c/button>\n          \u003cbutton class=\"btn\" type=\"button\" data-src=\"screencam\" aria-pressed=\"false\">Экран + лицо\u003c/button>\n        \u003c/div>\n        \u003cp class=\"small\" id=\"screenHint\" hidden>Показ экрана работает только на компьютере. С телефона эфир идёт с камеры.\u003c/p>\n        \u003cbutton class=\"btn\" type=\"button\" id=\"mic\" disabled>🎙 Микрофон включён\u003c/button>\n      \u003c/div>\n\n      \u003cbutton class=\"btn red big\" id=\"go\" disabled>Начать эфир\u003c/button>\n\n      \u003cdiv class=\"row\">\n        \u003cbutton class=\"btn disco-btn\" type=\"button\" id=\"disco\" disabled>🪩 Включить дискотеку\u003c/button>\n        \u003clabel class=\"small vol\" id=\"volRow\" hidden>Музыка \u003cinput type=\"range\" id=\"vol\" min=\"0\" max=\"100\" value=\"60\" aria-label=\"Громкость музыки\">\u003c/label>\n        \u003cp class=\"small\" id=\"discoHelp\">Огни вокруг видео у всех зрителей и танцевальная музыка в эфире. Сначала включите камеру или экран.\u003c/p>\n      \u003c/div>\n\n      \u003cdiv class=\"row\">\n        \u003cdiv class=\"stat\">\u003cspan>Зрителей сейчас\u003c/span>\u003cb id=\"viewers\">0\u003c/b>\u003c/div>\n        \u003cdiv class=\"stat\">\u003cspan>Подключено к видео\u003c/span>\u003cb id=\"peers\">0\u003c/b>\u003c/div>\n        \u003cdiv class=\"stat\">\u003cspan>В эфире\u003c/span>\u003cb id=\"time\">—\u003c/b>\u003c/div>\n        \u003cdiv class=\"stat\">\u003cspan>Реакций за эфир\u003c/span>\u003cb id=\"likes\">0\u003c/b>\u003c/div>\n      \u003c/div>\n\n      \u003cdiv class=\"row\">\n        \u003ch3>Опрос для зрителей\u003c/h3>\n        \u003csection class=\"poll\" id=\"poll\" hidden aria-live=\"polite\">\u003c/section>\n        \u003cform class=\"poll-new\" id=\"pollNew\" autocomplete=\"off\">\n          \u003cinput class=\"field\" id=\"pollQ\" maxlength=\"120\" placeholder=\"Вопрос, например: Что делаем дальше?\" aria-label=\"Вопрос\">\n          \u003cdiv class=\"poll-inputs\" id=\"pollOpts\">\n            \u003cinput class=\"field\" maxlength=\"60\" placeholder=\"Вариант 1\" aria-label=\"Вариант 1\">\n            \u003cinput class=\"field\" maxlength=\"60\" placeholder=\"Вариант 2\" aria-label=\"Вариант 2\">\n          \u003c/div>\n          \u003cdiv class=\"poll-new-row\">\n            \u003cbutton class=\"btn\" type=\"button\" id=\"pollAdd\">+ Вариант\u003c/button>\n            \u003cbutton class=\"btn red\" type=\"submit\">Запустить\u003c/button>\n          \u003c/div>\n          \u003cp class=\"err\" id=\"pollErr\">\u003c/p>\n        \u003c/form>\n      \u003c/div>\n\n      \u003cdiv class=\"row\">\n        \u003ch3>Второй ведущий\u003c/h3>\n        \u003cp class=\"co\" id=\"coStatus\">Пока нет.\u003c/p>\n        \u003cp class=\"small\" id=\"coHelp\">Отправьте ему ссылку на студию и пароль. Чтобы не было эха, обоим лучше быть в наушниках.\u003c/p>\n        \u003cdiv class=\"share\">\u003cinput id=\"studioLink\" readonly aria-label=\"Ссылка на студию\">\u003cbutton class=\"btn\" type=\"button\" data-copy=\"studioLink\">Копировать\u003c/button>\u003c/div>\n      \u003c/div>\n\n      \u003cdiv class=\"row\">\n        \u003ch3>Ссылка для зрителей\u003c/h3>\n        \u003cdiv class=\"share\">\u003cinput id=\"link\" readonly aria-label=\"Ссылка для зрителей\">\u003cbutton class=\"btn\" type=\"button\" data-copy=\"link\">Копировать\u003c/button>\u003c/div>\n      \u003c/div>\n      \u003cbutton class=\"btn\" type=\"button\" id=\"logout\">Выйти\u003c/button>\n    \u003c/aside>\n  \u003c/div>\n\u003c/main>\n\u003cdiv class=\"toast\" id=\"toast\">\u003c/div>\n\n\u003cscript src=\"/common.js\">\u003c/script>\n\u003cscript>\n{\n  const $ = id => document.getElementById(id);\n  const store = { get: k => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} } };\n  let session = store.get('efir-session');\n  let device = store.get('efir-device');\n  if (!device) { device = Math.random().toString(36).slice(2) + Date.now().toString(36); store.set('efir-device', device); }\n  let myName = store.get('efir-host-name') || '';\n  let es = null, myId = null, stream = null, source = null, micOn = true;\n  let wantLive = false, liveSince = null, wake = null, hostsInfo = [];\n  let discoOn = false, discoMine = false, music = null;\n  const coTiles = new Map(); // hostId -> { el, video, tag }\n\n  $('link').value = location.origin + '/';\n  $('studioLink').value = location.origin + '/studio';\n  $('myName').value = myName;\n\n  function toast(t) { const el = $('toast'); el.textContent = t; el.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('show'), 2200); }\n  function banner(t) { $('banner').textContent = t || ''; $('banner').hidden = !t; }\n\n  // ---------- вход ----------\n  function showLogin(msg) { $('app').hidden = true; $('login').hidden = false; $('loginErr').textContent = msg || ''; $('pass').focus(); }\n  $('login').onsubmit = async e => {\n    e.preventDefault();\n    $('loginErr').textContent = '';\n    const r = await Efir.post('/api/login', { password: $('pass').value }).catch(() => ({ ok: false, error: 'Нет связи с сайтом' }));\n    if (!r.ok) return $('loginErr').textContent = r.error || 'Ошибка';\n    session = r.session; store.set('efir-session', session); $('pass').value = '';\n    start();\n  };\n  $('logout').onclick = () => { stopLive(); if (es) es.close(); stopStream(); store.set('efir-session', null); session = null; showLogin(); };\n\n  async function boot() {\n    if (!session) return showLogin();\n    const r = await Efir.post('/api/check', { session }).catch(() => ({ ok: false }));\n    if (r.ok === true) start(); else { store.set('efir-session', null); session = null; showLogin(); }\n  }\n\n  // ---------- видео: своё и второго ведущего ----------\n  const tx = Efir.sender(() => stream, renderPeers);\n  const rx = Efir.receiver({\n    onStream(id, s, pipS) {\n      const t = coTile(id);\n      if (t.pip.srcObject !== pipS) t.pip.srcObject = pipS;\n      renderCo();\n      if (t.video.srcObject !== s) t.video.srcObject = s;\n      t.video.muted = false;\n      t.video.play().catch(() => { t.video.muted = true; t.video.play().catch(() => {}); $('coUnmute').hidden = false; });\n    },\n    onState() { renderCo(); },\n    onGone(id) { const t = coTiles.get(id); if (t) { t.video.srcObject = null; t.el.remove(); coTiles.delete(id); } layout(); renderCo(); },\n  });\n\n  function coTile(id) {\n    let t = coTiles.get(id);\n    if (t) return t;\n    const el = document.createElement('div'); el.className = 'tile';\n    const video = document.createElement('video'); video.autoplay = true; video.playsInline = true;\n    const tag = document.createElement('span'); tag.className = 'tag';\n    const pip = document.createElement('video'); pip.className = 'pipcam'; pip.autoplay = true; pip.playsInline = true; pip.muted = true; pip.hidden = true;\n    el.append(video, pip, tag);\n    $('tiles').append(el);\n    t = { el, video, pip, tag };\n    coTiles.set(id, t);\n    layout(); renderCo();\n    return t;\n  }\n  function layout() {\n    $('tiles').dataset.n = 1 + coTiles.size;\n    $('meTag').hidden = coTiles.size === 0;\n    $('previewNote').textContent = coTiles.size\n      ? 'Зрители видят вас обоих рядом, как здесь. Пока эфир идёт, не закрывайте и не сворачивайте эту вкладку.'\n      : 'Зрители видят то же, что и вы здесь. Пока эфир идёт, не закрывайте и не сворачивайте эту вкладку.';\n  }\n  $('coUnmute').onclick = () => { for (const t of coTiles.values()) { t.video.muted = false; t.video.play().catch(() => {}); } $('coUnmute').hidden = true; };\n\n  function renderCo() {\n    const other = hostsInfo.find(h => h.id !== myId);\n    const nm = other && other.name ? other.name : 'Второй ведущий';\n    $('coStatus').textContent = !other ? 'Пока нет.' : other.live ? nm + ' — в эфире' : nm + ' — в студии, ещё не в эфире';\n    $('coStatus').classList.toggle('on', !!(other && other.live));\n    $('coHelp').hidden = !!other;\n    for (const [id, t] of coTiles) {\n      const h = hostsInfo.find(x => x.id === id);\n      t.tag.textContent = h && h.name ? h.name : 'Второй ведущий';\n      const showPip = !!(h && h.pip && t.pip.srcObject && t.pip.srcObject.getVideoTracks().length);\n      if (t.pip.hidden === showPip) { t.pip.hidden = !showPip; if (showPip) t.pip.play().catch(() => {}); }\n    }\n  }\n\n  // ---------- имя ----------\n  function saveName() {\n    const v = $('myName').value.trim().slice(0, 30);\n    if (v === myName) return;\n    myName = v; store.set('efir-host-name', myName);\n    if (Efir.token) Efir.post('/api/name', { token: Efir.token, name: myName }).catch(() => {});\n  }\n  $('myName').addEventListener('change', saveName);\n  $('myName').addEventListener('blur', saveName);\n\n  // ---------- связь с сервером ----------\n  function start() {\n    $('login').hidden = true; $('app').hidden = false; banner('');\n    if (es) es.close();\n    es = Efir.connect({ role: 'host', session, device, name: myName }, {\n      'chat-history': d => chat.history(d),\n      chat: m => chat.add(m),\n      'chat-delete': d => chat.remove(d),\n      pin: d => chat.pin(d),\n      disco: d => applyDisco(d),\n      react: d => { fx.play(d); $('likes').textContent = (d.likes || 0).toLocaleString('ru-RU'); },\n      poll: d => { poll.update(d); $('pollNew').hidden = poll.active; },\n      hello(d) {\n        myId = d.id; Efir.setIce(d.iceServers);\n        tx.dropAll(); rx.closeAll();\n        if (stream && stream.pip) sendLayout();\n        renderDisco();\n        if (wantLive) Efir.post('/api/live', { token: Efir.token, live: true });\n      },\n      status(s) {\n        hostsInfo = s.hosts || [];\n        $('viewers').textContent = s.viewers;\n        $('likes').textContent = (s.likes || 0).toLocaleString('ru-RU');\n        const liveIds = new Set(hostsInfo.filter(h => h.live).map(h => h.id));\n        for (const id of rx.ids()) if (!liveIds.has(id)) rx.close(id);\n        renderCo(); render();\n      },\n      viewers({ ids }) { tx.dropAll(); ids.forEach(id => tx.add(id)); },\n      'viewer-joined'({ id }) { if (wantLive) tx.add(id); },\n      'viewer-left'({ id }) { tx.drop(id); },\n      signal({ from, data }) {\n        if (!data) return;\n        if (data.side === 'send') rx.handle(from, data);\n        else tx.handle(from, data, wantLive);\n      },\n      replaced() { es.close(); wantLive = false; tx.dropAll(); rx.closeAll(); render(); banner('Студия открыта у вас в другой вкладке или на другом устройстве. Здесь она отключена.'); $('go').disabled = true; },\n      full() { es.close(); banner('В студии уже два ведущих. Третий подключиться не может — попробуйте, когда кто-то выйдет.'); $('go').disabled = true; },\n      async error(src) {\n        if (src.readyState === EventSource.CLOSED && !$('banner').textContent) {\n          const r = await Efir.post('/api/check', { session }).catch(() => null);\n          if (r && r.ok === false) { store.set('efir-session', null); session = null; wantLive = false; tx.dropAll(); showLogin('Сессия закончилась, войдите снова'); }\n          else setTimeout(start, 2000);\n        }\n      },\n    });\n  }\n\n  // ---------- камера / экран ----------\n  // stream = { main, pip, audio, mic, stop() }: главное видео, окошко с лицом, звук для зрителей, сам микрофон.\n  const canScreen = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);\n  document.querySelectorAll('[data-src^=\"screen\"]').forEach(b => b.hidden = !canScreen);\n  $('screenHint').hidden = canScreen;\n\n  function stopStream() {\n    stopMusic();\n    if (stream) stream.stop();\n    stream = null;\n    $('preview').srcObject = null; $('mePip').srcObject = null; $('mePip').hidden = true; $('cover').hidden = false;\n  }\n\n  const camVideo = (facing, small) => ({ facingMode: facing, width: { ideal: small ? 640 : 1280 }, height: { ideal: small ? 360 : 720 }, frameRate: { ideal: 30 } });\n  const micOpts = { echoCancellation: true, noiseSuppression: true };\n\n  // Микрофон, звук игры и музыка дискотеки сводятся в одну дорожку для зрителей.\n  // bus — вход для музыки: всё, что в него попадает, слышат зрители.\n  function mixAudio(tracks) {\n    tracks = tracks.filter(Boolean);\n    try {\n      const ctx = new (window.AudioContext || window.webkitAudioContext)();\n      const dest = ctx.createMediaStreamDestination();\n      tracks.forEach(t => ctx.createMediaStreamSource(new MediaStream([t])).connect(dest));\n      const bus = ctx.createGain(); bus.connect(dest);\n      if (ctx.state === 'suspended') ctx.resume().catch(() => {});\n      return { track: dest.stream.getAudioTracks()[0], ctx, bus };\n    } catch { return { track: tracks[0] || null, ctx: null, bus: null }; }\n  }\n\n  async function capture(src) {\n    const all = [];\n    const keep = s => { s.getTracks().forEach(t => all.push(t)); return s; };\n    try {\n      if (src === 'user' || src === 'environment') {\n        const s = keep(await navigator.mediaDevices.getUserMedia({ video: camVideo(src), audio: micOpts }));\n        const mic = s.getAudioTracks()[0] || null;\n        const { track: audio, ctx, bus } = mixAudio([mic]);\n        return { main: s.getVideoTracks()[0], pip: null, audio, mic, all, ctx, bus };\n      }\n      // Экран (игра) — со звуком, если браузер разрешит его захватить.\n      const scr = keep(await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: true }));\n      const main = scr.getVideoTracks()[0];\n      try { main.contentHint = 'motion'; } catch {}\n      let cam = null;\n      try { cam = keep(await navigator.mediaDevices.getUserMedia({ video: src === 'screencam' ? camVideo('user', true) : false, audio: micOpts })); }\n      catch { if (src === 'screencam') { try { cam = keep(await navigator.mediaDevices.getUserMedia({ audio: micOpts })); toast('Камера недоступна — эфир пойдёт без лица'); } catch {} } }\n      const mic = (cam && cam.getAudioTracks()[0]) || null;\n      const { track: audio, ctx, bus } = mixAudio([mic, scr.getAudioTracks()[0]]);\n      return { main, pip: (cam && cam.getVideoTracks()[0]) || null, audio, mic, all, ctx, bus };\n    } catch (err) { all.forEach(t => t.stop()); throw err; }\n  }\n\n  function sendLayout() {\n    if (Efir.token) Efir.post('/api/layout', { token: Efir.token, pip: !!(stream && stream.pip) }).catch(() => {});\n  }\n\n  async function pick(src) {\n    let next;\n    try { next = await capture(src); }\n    catch (err) {\n      if (err && err.name === 'NotAllowedError' && src.startsWith('screen')) return toast('Показ экрана отменён');\n      $('camErr').textContent = err && err.name === 'NotAllowedError' ? 'Доступ к камере запрещён. Разрешите его в настройках браузера и попробуйте снова.' : 'Не удалось включить: ' + (err.message || err.name);\n      return;\n    }\n    next.stop = () => { next.all.forEach(t => t.stop()); if (next.ctx) next.ctx.close().catch(() => {}); };\n    const old = stream;\n    stream = next; source = src;\n    if (stream.mic) stream.mic.enabled = micOn;\n    $('preview').srcObject = new MediaStream([stream.main]);\n    $('preview').style.transform = src === 'user' ? 'scaleX(-1)' : '';\n    $('mePip').srcObject = stream.pip ? new MediaStream([stream.pip]) : null;\n    $('mePip').hidden = !stream.pip;\n    $('cover').hidden = true;\n    tx.replaceTracks(stream);\n    sendLayout();\n    if (discoMine && discoOn) startMusic();\n    else if (stream.ctx) setTimeout(() => { if (stream && stream.ctx) discoBuffer(stream.ctx.sampleRate); }, 1500); // музыка готовится заранее\n    if (old) old.stop();\n    // Нажали «Прекратить показ» в браузере — возвращаемся на камеру.\n    stream.main.addEventListener('ended', () => { if (stream === next && src.startsWith('screen')) pick('user'); });\n    document.querySelectorAll('#src .btn').forEach(b => b.setAttribute('aria-pressed', b.dataset.src === src));\n    $('go').disabled = !!$('banner').textContent; $('mic').disabled = !stream.mic;\n    renderDisco();\n    renderMic();\n  }\n  document.querySelectorAll('#src .btn').forEach(b => b.onclick = () => pick(b.dataset.src));\n\n  function renderMic() { $('mic').textContent = !stream || !stream.mic ? '🎙 Нет микрофона' : micOn ? '🎙 Микрофон включён' : '🔇 Микрофон выключен'; }\n  $('mic').onclick = () => { micOn = !micOn; if (stream && stream.mic) stream.mic.enabled = micOn; renderMic(); };\n\n  // ---------- эфир ----------\n  async function goLive() {\n    if (!stream) return;\n    saveName();\n    wantLive = true; render();\n    const r = await Efir.post('/api/live', { token: Efir.token, live: true }).catch(() => ({ ok: false }));\n    if (!r.ok) { wantLive = false; render(); return toast('Не удалось начать эфир'); }\n    liveSince = Date.now();\n    try { wake = await navigator.wakeLock.request('screen'); } catch {}\n  }\n  function stopLive() {\n    wantLive = false; liveSince = null; tx.dropAll();\n    if (Efir.token) Efir.post('/api/live', { token: Efir.token, live: false }).catch(() => {});\n    if (wake) { wake.release().catch(() => {}); wake = null; }\n    render();\n  }\n  $('go').onclick = () => {\n    if (!wantLive) return goLive();\n    $('go').dataset.confirm ? (delete $('go').dataset.confirm, stopLive()) : ($('go').dataset.confirm = '1', $('go').textContent = 'Нажмите ещё раз, чтобы завершить', setTimeout(() => { delete $('go').dataset.confirm; render(); }, 3000));\n  };\n  document.addEventListener('visibilitychange', async () => { if (wantLive && document.visibilityState === 'visible') { try { wake = await navigator.wakeLock.request('screen'); } catch {} } });\n  window.addEventListener('beforeunload', e => { if (wantLive) { e.preventDefault(); e.returnValue = ''; } });\n\n  function renderPeers() { $('peers').textContent = tx.connected(); }\n  function render() {\n    const me = hostsInfo.find(h => h.id === myId);\n    const on = wantLive && !!(me && me.live);\n    $('badge').classList.toggle('on', on);\n    $('badgeText').textContent = on ? 'В эфире ' + Efir.duration(liveSince) : wantLive ? 'Запускаем…' : 'Не в эфире';\n    $('time').textContent = on ? Efir.duration(liveSince) : '—';\n    if (!$('go').dataset.confirm) {\n      $('go').textContent = wantLive ? 'Завершить эфир' : 'Начать эфир';\n      $('go').classList.toggle('red', !wantLive);\n    }\n  }\n  setInterval(() => { render(); renderPeers(); }, 1000);\n\n  document.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {\n    const input = $(b.dataset.copy);\n    try { await navigator.clipboard.writeText(input.value); toast('Ссылка скопирована'); } catch { input.select(); toast('Выделено — скопируйте вручную'); }\n  });\n\n  const chat = Efir.chat($('chat'), { host: true });\n  const fx = Efir.reactions($('floaters'));\n  const poll = Efir.poll($('poll'), { host: true });\n\n  // ---------- дискотека ----------\n  // Своя музыка: 16 тактов в стиле диско, 124 удара в минуту, синтезируется прямо в браузере и крутится по кругу.\n  const discoCache = {};\n  function discoBuffer(sr) {\n    if (discoCache[sr]) return discoCache[sr];\n    const beat = 60 / 124, bars = 16, dur = bars * 4 * beat;\n    const oc = new OfflineAudioContext(2, Math.ceil(sr * dur), sr);\n    const comp = oc.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 4;\n    const out = oc.createGain(); out.gain.value = 0.55;\n    comp.connect(out); out.connect(oc.destination);\n    const noise = oc.createBuffer(1, sr, sr);\n    const nd = noise.getChannelData(0); for (let i = 0; i \u003c nd.length; i++) nd[i] = Math.random() * 2 - 1;\n    const env = (g, t, peak, a, r) => { g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + a); g.gain.exponentialRampToValueAtTime(0.0001, t + a + r); };\n    const chain = (...nodes) => { for (let i = 0; i \u003c nodes.length - 1; i++) nodes[i].connect(nodes[i + 1]); };\n    const kick = t => {\n      const o = oc.createOscillator(), g = oc.createGain();\n      o.frequency.setValueAtTime(150, t); o.frequency.exponentialRampToValueAtTime(45, t + 0.12);\n      env(g, t, 1, 0.003, 0.32); chain(o, g, comp); o.start(t); o.stop(t + 0.4);\n    };\n    const hiss = (t, type, freq, peak, r) => {\n      const s = oc.createBufferSource(), f = oc.createBiquadFilter(), g = oc.createGain();\n      s.buffer = noise; f.type = type; f.frequency.value = freq;\n      env(g, t, peak, 0.002, r); chain(s, f, g, comp); s.start(t, Math.random() * 0.5); s.stop(t + r + 0.05);\n    };\n    const tone = (t, freq, len, type, peak, cutoff) => {\n      const o = oc.createOscillator(), f = oc.createBiquadFilter(), g = oc.createGain();\n      o.type = type; o.frequency.value = freq; f.type = 'lowpass'; f.frequency.value = cutoff;\n      env(g, t, peak, 0.005, len); chain(o, f, g, comp); o.start(t); o.stop(t + len + 0.05);\n    };\n    // Ля минор — Фа — До — Соль, по два такта на аккорд.\n    const prog = [\n      { bass: 110, chord: [220, 261.63, 329.63] },\n      { bass: 87.31, chord: [174.61, 220, 261.63] },\n      { bass: 130.81, chord: [261.63, 329.63, 392] },\n      { bass: 98, chord: [196, 246.94, 293.66] },\n    ];\n    for (let bar = 0; bar \u003c bars; bar++) {\n      const c = prog[Math.floor(bar / 2) % 4];\n      for (let b = 0; b \u003c 4; b++) {\n        const t = (bar * 4 + b) * beat;\n        kick(t);\n        if (b === 1 || b === 3) hiss(t, 'bandpass', 1800, 0.5, 0.16);           // хлопок\n        hiss(t + beat / 2, 'highpass', 7000, 0.22, 0.09);                        // открытая тарелка\n        hiss(t + beat / 4, 'highpass', 9000, 0.06, 0.03);\n        hiss(t + beat * 3 / 4, 'highpass', 9000, 0.06, 0.03);\n        tone(t, c.bass, beat * 0.35, 'sawtooth', 0.28, 700);                      // диско-бас «через октаву»\n        tone(t + beat / 2, c.bass * 2, beat * 0.35, 'sawtooth', 0.24, 900);\n        if (bar >= 2) c.chord.forEach(f => tone(t + beat / 2, f, beat * 0.25, 'square', 0.035, 2200));\n        if (bar >= 8) {\n          const arp = [...c.chord, c.chord[1] * 2];\n          tone(t, arp[b] * 2, beat * 0.4, 'triangle', 0.09, 5000);\n          tone(t + beat / 2, arp[(b + 2) % 4] * 2, beat * 0.3, 'triangle', 0.06, 5000);\n        }\n      }\n    }\n    return (discoCache[sr] = oc.startRendering());\n  }\n\n  const vol = () => Math.pow(Number($('vol').value) / 100, 1.5) * 0.9;\n  async function startMusic() {\n    if (!stream || !stream.ctx) return toast('Сначала включите камеру или экран');\n    stopMusic();\n    const ctx = stream.ctx, bus = stream.bus;\n    const buf = await discoBuffer(ctx.sampleRate);\n    if (!stream || stream.ctx !== ctx) return;\n    const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;\n    const g = ctx.createGain(); g.gain.value = vol();\n    src.connect(g); g.connect(bus); g.connect(ctx.destination); // в эфир и себе в колонки\n    if (ctx.state === 'suspended') ctx.resume().catch(() => {});\n    src.start();\n    music = { src, g };\n  }\n  function stopMusic() {\n    if (!music) return;\n    try { music.src.stop(); } catch {}\n    music.src.disconnect(); music.g.disconnect(); music = null;\n  }\n  $('vol').addEventListener('input', () => { if (music) music.g.gain.value = vol(); });\n\n  function applyDisco(d) {\n    discoOn = !!d.on;\n    const mine = discoOn && d.by === device;\n    if (discoMine && !mine) stopMusic();\n    // Дискотека «наша», но музыка не играет (например, страницу перезагрузили) — гасим, чтобы не было огней без музыки.\n    if (mine && !music) { Efir.post('/api/disco', { token: Efir.token, on: false }).catch(() => {}); }\n    discoMine = mine;\n    Efir.setDisco(discoOn);\n    renderDisco();\n  }\n  function renderDisco() {\n    const b = $('disco');\n    b.disabled = !stream || !Efir.token;\n    b.textContent = discoOn ? '🪩 Выключить дискотеку' : '🪩 Включить дискотеку';\n    b.classList.toggle('on', discoOn);\n    $('volRow').hidden = !discoMine;\n    $('discoHelp').textContent = !stream ? 'Огни вокруг видео у всех зрителей и танцевальная музыка в эфире. Сначала включите камеру или экран.'\n      : discoMine ? 'Музыка идёт в эфир вместе с вашим голосом. В наушниках звук будет чище.'\n      : discoOn ? 'Дискотеку включил второй ведущий — музыка идёт из его эфира.'\n      : 'Огни вокруг видео у всех зрителей и танцевальная музыка в эфире.';\n  }\n  $('disco').onclick = async () => {\n    if (discoOn) { stopMusic(); discoMine = false; Efir.post('/api/disco', { token: Efir.token, on: false }); return; }\n    $('disco').disabled = true;\n    $('disco').textContent = '🪩 Загружаем музыку…';\n    await startMusic();\n    if (music) Efir.post('/api/disco', { token: Efir.token, on: true });\n    else renderDisco();\n  };\n\n  // ---------- новый опрос ----------\n  $('pollAdd').onclick = () => {\n    const box = $('pollOpts');\n    if (box.children.length >= 4) return;\n    const i = box.children.length + 1;\n    const inp = document.createElement('input');\n    inp.className = 'field'; inp.maxLength = 60; inp.placeholder = 'Вариант ' + i; inp.setAttribute('aria-label', 'Вариант ' + i);\n    box.append(inp); inp.focus();\n    $('pollAdd').hidden = box.children.length >= 4;\n  };\n  $('pollNew').onsubmit = async e => {\n    e.preventDefault();\n    const q = $('pollQ').value.trim();\n    const options = [...$('pollOpts').querySelectorAll('input')].map(i => i.value.trim()).filter(Boolean);\n    if (!q || options.length \u003c 2) return $('pollErr').textContent = 'Напишите вопрос и хотя бы два варианта';\n    $('pollErr').textContent = '';\n    const r = await Efir.post('/api/poll', { token: Efir.token, q, options }).catch(() => ({ ok: false }));\n    if (!r.ok) return $('pollErr').textContent = r.error || 'Не получилось запустить опрос';\n    $('pollQ').value = '';\n    const box = $('pollOpts');\n    [...box.querySelectorAll('input')].forEach((inp, i) => { if (i > 1) inp.remove(); else inp.value = ''; });\n    $('pollAdd').hidden = false;\n  };\n\n  boot();\n}\n\u003c/script>\n\u003c/body>\n\u003c/html>\n","style.css":"/*\nVOICE   — тихая телестудия: тёмный зал, один красный сигнал «в эфире».\nIDEA    — экран-монитор в аппаратной: всё внимание на картинке.\nPICTURE — само видео 16:9; без эфира — пульсирующий маяк сигнала.\nCOLOUR  — графит #0c0c10, тёплый белый, сигнальный красный #ff3b30.\nTYPE    — Unbounded для названия, системный шрифт для текста.\n*/\n:root{--bg:#0c0c10;--panel:#16161c;--line:#26262e;--ink:#f3f1ec;--mute:#9a99a3;--red:#ff3b30;--ok:#34c77b;color-scheme:dark}\n*{box-sizing:border-box;min-width:0}\n[hidden]{display:none!important}\nhtml,body{height:100%}\nbody{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif;-webkit-font-smoothing:antialiased}\na{color:inherit}\n.top{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:18px max(4vw,16px);border-bottom:1px solid var(--line)}\n.brand{font:700 clamp(20px,3vw,28px)/1.05 Unbounded,system-ui,sans-serif;margin:0;letter-spacing:-.01em;display:flex;align-items:center;gap:10px}\n.logo{width:1.45em;height:1.45em;flex:none}\n.spacer{flex:1}\n.badge{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;font-size:14px;font-weight:600;background:var(--panel);border:1px solid var(--line);color:var(--mute);white-space:nowrap}\n.badge i{width:9px;height:9px;border-radius:50%;background:currentColor}\n.badge.on{background:var(--red);border-color:var(--red);color:#fff}\n.badge.on i{background:#fff;animation:blink 1.4s infinite}\n.count{color:var(--mute);font-size:14px;white-space:nowrap}\nmain{max-width:1180px;margin:0 auto;padding:clamp(16px,3vw,32px) max(4vw,16px)}\n.stage{position:relative;aspect-ratio:16/9;background:#000;border-radius:14px;overflow:hidden;box-shadow:0 30px 80px -30px #000}\n.stage video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}\n.cover{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;text-align:center;gap:14px;padding:24px;background:radial-gradient(circle at 50% 42%,#1b1b23 0,#0a0a0d 70%)}\n.cover[hidden]{display:none}\n.cover h2{margin:0;font:600 clamp(20px,3.4vw,32px)/1.15 Unbounded,system-ui,sans-serif}\n.cover p{margin:0;color:var(--mute);max-width:34ch}\n.beacon{position:relative;width:64px;height:64px;border-radius:50%;background:#2a2a33}\n.beacon::before,.beacon::after{content:\"\";position:absolute;inset:0;border-radius:50%;border:2px solid #3a3a46;animation:ring 2.6s infinite}\n.beacon::after{animation-delay:1.3s}\n.beacon.on{background:var(--red)}\n.beacon.on::before,.beacon.on::after{border-color:var(--red)}\n.overlay{position:absolute;left:12px;bottom:12px;right:12px;display:flex;gap:8px;justify-content:flex-end;pointer-events:none}\n.overlay>*{pointer-events:auto}\n.btn{appearance:none;border:1px solid var(--line);background:var(--panel);color:var(--ink);font:600 15px/1 system-ui,sans-serif;padding:0 18px;min-height:44px;border-radius:10px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;white-space:nowrap}\n.btn:hover{border-color:#3a3a46}\n.btn:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--ink);outline-offset:2px}\n.btn.glass{background:rgba(12,12,16,.72);backdrop-filter:blur(8px);border-color:rgba(255,255,255,.12)}\n.btn.red{background:var(--red);border-color:var(--red);color:#fff}\n.btn.big{min-height:56px;font-size:17px;width:100%}\n.btn[disabled]{opacity:.45;cursor:default}\n.btn[hidden]{display:none}\n.note{color:var(--mute);font-size:14px;margin:14px 2px 0}\nfooter{max-width:1320px;margin:0 auto;padding:8px max(4vw,16px) 32px;color:#5d5c66;font-size:13px}\nfooter a{color:#6f6e78;text-decoration:none}\n/* студия */\n.studio{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:24px;align-items:start}\n.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;display:grid;gap:16px}\n.panel h3{margin:0;font-size:13px;color:var(--mute);font-weight:600}\n.row{display:grid;gap:8px}\n.seg{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}\n.seg .btn{padding:0 6px;font-size:14px}\n.seg .btn[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}\n.stat{display:flex;justify-content:space-between;gap:12px;font-size:15px}\n.stat b{font-variant-numeric:tabular-nums}\n.share{display:flex;gap:8px}\n.share input{flex:1;font:15px system-ui,sans-serif;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:0 12px;min-height:44px}\n.login{max-width:380px;margin:8vh auto;display:grid;gap:14px}\n.login input{font:16px system-ui,sans-serif;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:0 14px;min-height:50px}\n.login h2{margin:0;font:600 26px/1.15 Unbounded,system-ui,sans-serif}\n.err{color:#ff8a80;font-size:14px;min-height:1.4em;margin:0}\n.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:10px;font-weight:600;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none}\n.toast.show{opacity:1}\n/* несколько ведущих */\n.tiles{position:absolute;inset:0;display:grid;grid-template-columns:repeat(var(--cols,1),minmax(0,1fr));gap:2px;background:#000}\n.tiles[data-n=\"2\"],.tiles[data-n=\"3\"]{--cols:2}\n.tile{position:relative;background:#000;overflow:hidden;min-height:0}\n.tile .cover{border-radius:0}\n.tag{position:absolute;left:10px;top:10px;max-width:calc(100% - 20px);padding:4px 10px;border-radius:999px;background:rgba(12,12,16,.72);backdrop-filter:blur(6px);font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:1}\n.banner{margin:0 0 16px;padding:12px 16px;border-radius:12px;background:#3a1512;border:1px solid #6b241e;color:#ffd2cd;font-size:15px}\n.field{font:16px system-ui,sans-serif;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:0 12px;min-height:44px;width:100%}\n.small{margin:0;color:var(--mute);font-size:13px}\n.co{margin:0;font-weight:600}\n.co.on{color:var(--red)}\n@media(max-width:600px){.tag{font-size:12px;left:6px;top:6px;padding:3px 8px}}\n\n/* окошко с лицом (экран + лицо) */\n.pipcam{position:absolute!important;inset:auto auto 12px 12px!important;width:26%!important;height:auto!important;aspect-ratio:16/9;object-fit:cover!important;border-radius:10px;border:2px solid rgba(255,255,255,.85);box-shadow:0 8px 24px rgba(0,0,0,.5);background:#000;z-index:1}\n.pipcam.mirror{transform:scaleX(-1)}\n.pipcam[hidden]{display:none!important}\n.tiles[data-n=\"2\"] .pipcam{width:34%!important}\n@media(max-width:600px){.pipcam{inset:auto auto 8px 8px!important;border-width:1.5px;border-radius:7px;width:30%!important}}\n\n/* дискотека: огни в пустых местах вокруг видео и чата, рамка видео переливается в такт (124 удара в минуту) */\n.top,main,footer,.login{position:relative;z-index:1}\n.disco-lights{position:fixed;inset:0;pointer-events:none;z-index:0;overflow:hidden;opacity:0;transition:opacity .8s}\nbody.disco .disco-lights{opacity:1}\n.disco-lights i{position:absolute;width:46vmax;height:46vmax;border-radius:50%;filter:blur(70px);opacity:.5;mix-blend-mode:screen;animation:roam 8s ease-in-out infinite alternate}\n.disco-lights i:nth-child(1){background:#ff2d55;left:-14%;top:-12%;animation-duration:7s}\n.disco-lights i:nth-child(2){background:#00d5ff;right:-14%;top:10%;animation-duration:9s;animation-delay:-3s}\n.disco-lights i:nth-child(3){background:#a855ff;left:15%;bottom:-20%;animation-duration:8s;animation-delay:-5s}\n.disco-lights i:nth-child(4){background:#ffd60a;right:5%;bottom:-18%;animation-duration:10s;animation-delay:-2s}\n.disco-lights i:nth-child(5){background:#30d158;left:38%;top:-26%;animation-duration:11s;animation-delay:-6s}\n.disco-lights i:nth-child(6){background:#ff7a1a;left:-10%;bottom:10%;animation-duration:9.5s;animation-delay:-4s}\n.disco-lights::before{content:\"\";position:absolute;left:50%;top:-70vmax;width:140vmax;height:140vmax;margin-left:-70vmax;background:repeating-conic-gradient(from 0deg,rgba(255,255,255,.13) 0 5deg,transparent 5deg 22deg);animation:spin 14s linear infinite;-webkit-mask:radial-gradient(circle,#000 25%,transparent 68%);mask:radial-gradient(circle,#000 25%,transparent 68%)}\n.disco-lights::after{content:\"\";position:absolute;inset:0;background:radial-gradient(circle at 50% 0,rgba(255,255,255,.12),transparent 55%);animation:beat .4839s ease-out infinite}\n.disco-lights .ball{position:absolute;left:50%;top:2px;font-size:42px;line-height:1;transform-origin:50% -40px;animation:sway 1.935s ease-in-out infinite;filter:drop-shadow(0 0 16px rgba(255,255,255,.9))}\nbody.disco .top{border-bottom-color:transparent;background:rgba(12,12,16,.35)}\nbody.disco .stage{animation:glow 1.935s linear infinite}\nbody.disco .btn.hot{animation:hot .9675s ease-in-out infinite}\n@keyframes roam{0%{transform:translate(0,0) scale(1)}50%{transform:translate(10vw,8vh) scale(1.25)}100%{transform:translate(-8vw,14vh) scale(.85)}}\n@keyframes spin{to{transform:rotate(360deg)}}\n@keyframes beat{0%{opacity:1}100%{opacity:0}}\n@keyframes sway{0%,100%{transform:translateX(-50%) rotate(-8deg)}50%{transform:translateX(-50%) rotate(8deg)}}\n@keyframes glow{0%{box-shadow:0 0 0 3px #ff2d55,0 0 50px 8px rgba(255,45,85,.7)}25%{box-shadow:0 0 0 3px #ffd60a,0 0 50px 8px rgba(255,214,10,.7)}50%{box-shadow:0 0 0 3px #30d158,0 0 50px 8px rgba(48,209,88,.7)}75%{box-shadow:0 0 0 3px #00d5ff,0 0 50px 8px rgba(0,213,255,.7)}100%{box-shadow:0 0 0 3px #ff2d55,0 0 50px 8px rgba(255,45,85,.7)}}\n@keyframes hot{50%{transform:scale(1.06);box-shadow:0 0 24px rgba(255,255,255,.35)}}\n.disco-btn{width:100%}\n.disco-btn.on{background:linear-gradient(90deg,#ff2d55,#a855ff,#00d5ff);border-color:transparent;color:#fff}\n.vol{display:flex;align-items:center;gap:10px}\n.vol input{flex:1;accent-color:#ff3b30;min-height:32px}\n@media(max-width:600px){.disco-lights .ball{font-size:30px}}\n\n/* реакции */\n.stage{touch-action:manipulation;-webkit-user-select:none;user-select:none}\n.floaters{position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:2}\n.fl{position:absolute;bottom:6%;line-height:1;animation:rise 2.6s cubic-bezier(.2,.6,.4,1) forwards;filter:drop-shadow(0 2px 6px rgba(0,0,0,.45))}\n.fl-big{position:absolute;font-size:96px;line-height:1;transform:translate(-50%,-50%);animation:pop 0.9s ease-out forwards;filter:drop-shadow(0 6px 18px rgba(0,0,0,.5))}\n@keyframes rise{0%{opacity:0;transform:translate(0,0) scale(.5)}12%{opacity:1;transform:translate(calc(var(--dx)*-.3),-30px) scale(1.15)}55%{transform:translate(var(--dx),-140px) scale(1)}100%{opacity:0;transform:translate(calc(var(--dx)*-.5),-260px) scale(.9)}}\n@keyframes pop{0%{opacity:0;transform:translate(-50%,-50%) scale(.3) rotate(-12deg)}25%{opacity:1;transform:translate(-50%,-50%) scale(1.15) rotate(4deg)}60%{transform:translate(-50%,-55%) scale(1)}100%{opacity:0;transform:translate(-50%,-80%) scale(.9)}}\n.react-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px}\n.react-btns{display:flex;gap:6px;flex-wrap:wrap}\n.react-btns button{width:48px;height:48px;border-radius:50%;border:1px solid var(--line);background:var(--panel);font-size:24px;line-height:1;cursor:pointer;display:grid;place-items:center;transition:transform .12s}\n.react-btns button:hover{border-color:#3a3a46;transform:translateY(-2px)}\n.react-btns button:active{transform:scale(.88)}\n.react-btns button.pop{animation:tap .35s ease-out}\n@keyframes tap{40%{transform:scale(1.25)}100%{transform:scale(1)}}\n.likes{margin-left:auto;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--mute);font-size:15px}\n.tip{margin-top:8px}\n/* опрос */\n.poll{margin-top:16px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;display:grid;gap:12px}\n.s-panel .poll{margin-top:0;background:var(--bg)}\n.poll-head{display:flex;justify-content:space-between;align-items:center;gap:8px}\n.poll-label{font-size:12px;font-weight:700;color:var(--mute);background:var(--bg);border:1px solid var(--line);padding:3px 10px;border-radius:999px}\n.poll-label.on{color:#fff;background:#6b3cff;border-color:#6b3cff}\n.poll-total{font-size:13px;color:var(--mute)}\n.poll h4{margin:0;font-size:18px;line-height:1.3;overflow-wrap:anywhere}\n.poll-opts{display:grid;gap:8px}\n.poll-opt{position:relative;display:flex;align-items:center;gap:10px;min-height:46px;padding:0 14px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:600 15px/1.25 system-ui,sans-serif;text-align:left;overflow:hidden;width:100%}\nbutton.poll-opt{cursor:pointer}\nbutton.poll-opt:hover{border-color:#6b3cff}\n.poll-opt i{position:absolute;left:0;top:0;bottom:0;background:#2b2440;transition:width .5s ease}\n.poll-opt.mine i,.poll-opt.win i{background:#4a2fa8}\n.poll-opt span{position:relative;flex:1;padding:10px 0;overflow-wrap:anywhere}\n.poll-opt b{position:relative;font-variant-numeric:tabular-nums}\n.poll-opt.mine span::after{content:\" ✓\";color:#b9a6ff}\n.poll-actions .btn{width:100%}\n.poll-new{display:grid;gap:8px}\n.poll-new[hidden]{display:none}\n.poll-inputs{display:grid;gap:6px}\n.poll-new-row{display:flex;gap:8px}\n.poll-new-row .btn{flex:1}\n/* закреп и инструменты ведущего в чате */\n.chat-pin{display:flex;gap:10px;align-items:flex-start;padding:10px 16px;background:#22202b;border-bottom:1px solid var(--line);font-size:14px;line-height:1.35}\n.chat-pin>div{flex:1;min-width:0;overflow-wrap:anywhere}\n.chat-pin b{margin-right:6px}\n.unpin{border:0;background:none;color:var(--mute);font-size:20px;width:32px;height:32px;margin:-6px -8px -6px 0;border-radius:8px;cursor:pointer}\n.unpin:hover{color:var(--ink);background:var(--bg)}\n.chat-tools{position:absolute;right:-6px;top:-4px;display:flex}\n.chat-tools button{width:32px;height:32px;border:0;background:none;color:#6f6e78;font-size:16px;cursor:pointer;border-radius:8px;opacity:.55}\n.chat-tools button:hover{opacity:1;background:var(--bg);color:var(--red)}\n.chat-list li:has(.chat-tools){padding-right:64px}\n@media(max-width:600px){.react-btns button{width:44px;height:44px;font-size:22px}.fl-big{font-size:72px}}\n\n/* чат */\n.watch{max-width:1320px;display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:24px;align-items:start}\n.studio{grid-template-areas:\"preview panel\" \"chat panel\";grid-template-rows:auto 1fr}\n.s-chat{align-self:start}\n.s-preview{grid-area:preview}.s-panel{grid-area:panel}.s-chat{grid-area:chat}\n.chat{background:var(--panel);border:1px solid var(--line);border-radius:14px;display:flex;flex-direction:column;height:min(72vh,600px);overflow:hidden;position:relative}\n.s-chat{height:380px}\n.chat-head{margin:0;padding:14px 16px;font-size:13px;color:var(--mute);font-weight:600;border-bottom:1px solid var(--line)}\n.chat-list{list-style:none;margin:0;padding:10px 16px;flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:10px;overscroll-behavior:contain}\n.chat-list li{position:relative;font-size:15px;line-height:1.4;overflow-wrap:anywhere;padding-right:22px}\n.chat-list b{font-weight:700;margin-right:6px}\n.chat-list time{color:#6f6e78;font-size:12px;margin-right:6px;font-variant-numeric:tabular-nums}\n.chat-list span{display:block;color:#dcdad4}\n.chat-list li.host b{color:var(--red)}\n.chat-list li.host span{color:var(--ink)}\n.chat-del{position:absolute;right:-6px;top:-4px;width:32px;height:32px;border:0;background:none;color:#6f6e78;font-size:20px;cursor:pointer;border-radius:8px}\n.chat-del:hover{color:var(--red);background:var(--bg)}\n.chat-empty{position:absolute;inset:52px 16px auto;margin:0;color:var(--mute);font-size:14px;text-align:center;pointer-events:none}\n.chat-form{padding:12px;border-top:1px solid var(--line);display:grid;gap:8px}\n.chat-row{display:flex;gap:8px}\n.chat-form input{flex:1;font:16px system-ui,sans-serif;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:0 12px;min-height:44px;width:100%}\n.chat-form .btn{padding:0 14px}\n.chat-me{margin:0;font-size:13px;color:var(--mute)}\n.chat-me b{color:var(--ink)}\n.linkbtn{border:0;background:none;color:var(--mute);text-decoration:underline;font:inherit;cursor:pointer;padding:4px 2px}\n.chat-hint{margin:0;font-size:13px;color:#ff8a80;min-height:0}\n.chat-hint:empty{display:none}\n@media(max-width:960px){.watch{grid-template-columns:minmax(0,1fr)}.chat{height:60vh;min-height:320px}}\n@media(max-width:860px){.studio{grid-template-columns:minmax(0,1fr);grid-template-areas:\"preview\" \"panel\" \"chat\"}.s-chat{height:60vh;min-height:320px}}\n@media(max-width:600px){.stage{border-radius:10px;margin-inline:calc(-1 * max(4vw,16px));border-radius:0}.top{padding-block:14px}}\n@keyframes blink{50%{opacity:.25}}\n@keyframes ring{from{transform:scale(1);opacity:.9}to{transform:scale(2.2);opacity:0}}\n@media(prefers-reduced-motion:reduce){*{animation:none!important}}\n"};
-const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
-
-// ---------- состояние ----------
-const clients = new Map();   // id -> { id, token, role: 'viewer'|'host', res, device, name, live, since }
-const byToken = new Map();   // token -> client
-const sessions = new Set();  // сессии ведущих после входа
-const failures = new Map();  // ip -> { n, until }
-const chat = [];             // последние сообщения чата
-let chatSeq = 0;
-let pin = null;              // закреплённое сообщение
-const REACTIONS = ['❤️', '🔥', '😂', '👏', '😮', '🎉'];
-let likes = 0;               // реакций за текущий эфир
-let reactBuf = [], reactTimer = null;
-let poll = null, pollSeq = 0, pollTimer = null; // текущий опрос
-let disco = { on: false, by: '' };                // дискотека: кто включил (устройство ведущего)
-
-const rid = (n = 16) => crypto.randomBytes(n).toString('hex');
-const clean = (s, max) => String(s || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
-
-function send(client, event, data) {
-  if (!client || client.res.writableEnded) return;
-  client.res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-}
-const all = () => [...clients.values()];
-const viewers = () => all().filter(c => c.role === 'viewer');
-const hosts = () => all().filter(c => c.role === 'host');
-const liveHosts = () => hosts().filter(h => h.live);
-
-function pushStatus() {
-  const lh = liveHosts();
-  const st = {
-    live: lh.length > 0,
-    since: lh.length ? Math.min(...lh.map(h => h.since)) : null,
-    viewers: viewers().length,
-    hosts: hosts().map(h => ({ id: h.id, name: h.name, live: h.live, pip: !!h.pip })),
-    likes,
-  };
-  for (const c of clients.values()) send(c, 'status', st);
-}
-
-const broadcast = (event, data) => { for (const c of clients.values()) send(c, event, data); };
-
-// Реакции копятся и рассылаются пачками, чтобы не заваливать сеть.
-function flushReacts() {
-  reactTimer = null;
-  if (!reactBuf.length) return;
-  broadcast('react', { items: reactBuf.slice(0, 60), likes });
-  reactBuf = [];
-}
-
-function pollView() {
-  if (!poll) return null;
-  return { id: poll.id, q: poll.q, open: poll.open, options: poll.options.map(o => ({ t: o.t, n: o.n })), total: poll.voters.size };
-}
-function pushPoll(now) {
-  if (now) { clearTimeout(pollTimer); pollTimer = null; return broadcast('poll', { poll: pollView() }); }
-  if (!pollTimer) pollTimer = setTimeout(() => { pollTimer = null; broadcast('poll', { poll: pollView() }); }, 300);
-}
-
-function passwordOk(a) {
-  const h = s => crypto.createHash('sha256').update(String(s)).digest();
-  return PASSWORDS.some(p => crypto.timingSafeEqual(h(a), h(p)));
-}
-
-function readJSON(req, limit = 64 * 1024) {
-  return new Promise((resolve, reject) => {
-    let size = 0; const chunks = [];
-    req.on('data', c => { size += c.length; if (size > limit) { reject(new Error('too big')); req.destroy(); } else chunks.push(c); });
-    req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString() || '{}')); } catch { reject(new Error('bad json')); } });
-    req.on('error', reject);
-  });
-}
-
-function json(res, code, data) {
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(JSON.stringify(data));
-}
-
-function ipOf(req) {
-  return (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress;
-}
-
-// ---------- SSE ----------
-function openEvents(req, res, url) {
-  const role = url.searchParams.get('role') === 'host' ? 'host' : 'viewer';
-  if (role === 'host' && !sessions.has(url.searchParams.get('session') || '')) {
-    return json(res, 401, { error: 'unauthorized' });
-  }
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-store, no-transform',
-    'Connection': 'keep-alive',
-    'X-Accel-Buffering': 'no',
-  });
-  res.write('retry: 2000\n\n');
-
-  const client = { id: rid(8), token: rid(), role, res, live: false, since: null, name: '' };
-
-  if (role === 'host') {
-    client.device = clean(url.searchParams.get('device'), 40);
-    client.name = clean(url.searchParams.get('name'), 30);
-    // Тот же ведущий переподключился (другая вкладка или обрыв связи) — старое подключение закрываем.
-    const same = hosts().find(h => client.device && h.device === client.device);
-    if (same) { send(same, 'replaced', {}); same.res.end(); }
-    else if (hosts().length >= MAX_HOSTS) { send(client, 'full', {}); return res.end(); }
-  }
-
-  clients.set(client.id, client);
-  byToken.set(client.token, client);
-  send(client, 'hello', { id: client.id, token: client.token, iceServers: ICE_SERVERS });
-  send(client, 'chat-history', { items: chat });
-  send(client, 'pin', { pin });
-  send(client, 'poll', { poll: pollView() });
-  send(client, 'disco', disco);
-
-  // Ведущие, которые уже в эфире, подключают новичка (зрителя или второго ведущего).
-  for (const h of liveHosts()) if (h !== client) send(h, 'viewer-joined', { id: client.id });
-  pushStatus();
-
-  const ping = setInterval(() => { if (!res.writableEnded) res.write(': ping\n\n'); }, 15000);
-  req.on('close', () => {
-    clearInterval(ping);
-    if (clients.get(client.id) !== client) return;
-    clients.delete(client.id);
-    byToken.delete(client.token);
-    for (const h of liveHosts()) send(h, 'viewer-left', { id: client.id });
-    pushStatus();
-    // Ведущий, включивший дискотеку, ушёл и не вернулся за 5 секунд — музыка остановилась, гасим огни.
-    if (client.role === 'host' && disco.on && disco.by === client.device) {
-      setTimeout(() => {
-        if (disco.on && disco.by === client.device && !hosts().some(h => h.device === client.device)) {
-          disco = { on: false, by: '' }; broadcast('disco', disco);
-        }
-      }, 5000);
+async function getWeather() {
+  try {
+    const req = new Request(API)
+    req.timeoutInterval = 12
+    const data = await req.loadJSON()
+    if (!data || !data.current) throw new Error("bad data")
+    data.savedAt = Date.now()
+    fm.writeString(cachePath, JSON.stringify(data))
+    return data
+  } catch (e) {
+    if (fm.fileExists(cachePath)) {
+      const d = JSON.parse(fm.readString(cachePath))
+      d.offline = true
+      return d
     }
-  });
+    return null
+  }
 }
 
-// ---------- API ----------
-async function api(req, res, url) {
-  const p = url.pathname;
+// ---------- Коды погоды ----------
+function wx(code, day) {
+  const t = {
+    0: ["Ясно", "sun.max.fill", "moon.stars.fill"],
+    1: ["Почти ясно", "sun.max.fill", "moon.stars.fill"],
+    2: ["Переменная облачность", "cloud.sun.fill", "cloud.moon.fill"],
+    3: ["Пасмурно", "cloud.fill"],
+    45: ["Туман", "cloud.fog.fill"], 48: ["Туман, изморозь", "cloud.fog.fill"],
+    51: ["Слабая морось", "cloud.drizzle.fill"], 53: ["Морось", "cloud.drizzle.fill"], 55: ["Сильная морось", "cloud.drizzle.fill"],
+    56: ["Ледяная морось", "cloud.sleet.fill"], 57: ["Ледяная морось", "cloud.sleet.fill"],
+    61: ["Небольшой дождь", "cloud.rain.fill"], 63: ["Дождь", "cloud.rain.fill"], 65: ["Сильный дождь", "cloud.heavyrain.fill"],
+    66: ["Ледяной дождь", "cloud.sleet.fill"], 67: ["Ледяной дождь", "cloud.sleet.fill"],
+    71: ["Небольшой снег", "cloud.snow.fill"], 73: ["Снег", "cloud.snow.fill"], 75: ["Сильный снег", "snowflake"],
+    77: ["Снежная крупа", "cloud.hail.fill"],
+    80: ["Ливень", "cloud.heavyrain.fill"], 81: ["Ливень", "cloud.heavyrain.fill"], 82: ["Сильный ливень", "cloud.heavyrain.fill"],
+    85: ["Снегопад", "cloud.snow.fill"], 86: ["Сильный снегопад", "snowflake"],
+    95: ["Гроза", "cloud.bolt.rain.fill"], 96: ["Гроза с градом", "cloud.bolt.rain.fill"], 99: ["Гроза с градом", "cloud.bolt.rain.fill"]
+  }[code] || ["—", "cloud.fill"]
+  const sym = (!day && t[2]) ? t[2] : t[1]
+  const tint = sym.indexOf("sun") === 0 ? "#FFD36B" : sym.indexOf("moon") === 0 ? "#F4E7B8" : "#FFFFFF"
+  return { text: t[0], sym: sym, tint: tint }
+}
 
-  if (p === '/api/events' && req.method === 'GET') return openEvents(req, res, url);
+function symImg(name, size) {
+  let s = SFSymbol.named(name)
+  if (!s || !s.image) s = SFSymbol.named("cloud.fill")
+  s.applyFont(Font.systemFont(size))
+  return s.image
+}
 
-  if (req.method !== 'POST') return json(res, 405, { error: 'method' });
-  let body;
-  try { body = await readJSON(req); } catch { return json(res, 400, { error: 'bad request' }); }
+// ---------- Фон: небо, объёмный снег, снежная шапка, гирлянда ----------
+const rnd = (a, b) => a + Math.random() * (b - a)
+const hex2 = n => ("0" + Math.round(n).toString(16)).slice(-2)
+function mix(c1, c2, t) {
+  const a = [1, 3, 5].map(i => parseInt(c1.substr(i, 2), 16))
+  const b = [1, 3, 5].map(i => parseInt(c2.substr(i, 2), 16))
+  return "#" + a.map((v, i) => hex2(v + (b[i] - v) * t)).join("")
+}
 
-  if (p === '/api/login') {
-    const ip = ipOf(req); const f = failures.get(ip);
-    if (f && f.until > Date.now()) return json(res, 429, { error: 'Слишком много попыток. Подождите 10 минут.' });
-    if (typeof body.password === 'string' && passwordOk(body.password)) {
-      failures.delete(ip);
-      const s = rid(); sessions.add(s);
-      return json(res, 200, { session: s });
+function drawBackground(W, H, isDay) {
+  const dc = new DrawContext()
+  dc.size = new Size(W, H)
+  dc.opaque = true
+  dc.respectScreenScale = true
+
+  // небо
+  const top = isDay ? "#3B5BA8" : "#1E3170", mid = isDay ? "#26407F" : "#142254", bot = "#0A1233"
+  for (let y = 0; y < H; y += 2) {
+    const t = y / H
+    dc.setFillColor(new Color(t < 0.5 ? mix(top, mid, t * 2) : mix(mid, bot, (t - 0.5) * 2)))
+    dc.fillRect(new Rect(0, y, W, 2))
+  }
+
+  // сугробы внизу
+  function hill(base, amp, alpha, ph) {
+    const p = new Path()
+    p.move(new Point(0, H))
+    for (let x = 0; x <= W; x += 4) p.addLine(new Point(x, base + amp * Math.sin(x / W * Math.PI * 2 + ph)))
+    p.addLine(new Point(W, H))
+    p.closeSubpath()
+    dc.addPath(p)
+    dc.setFillColor(new Color("#DCE6FF", alpha))
+    dc.fillPath()
+  }
+  hill(H * 0.80, 8, 0.08, 1)
+  hill(H * 0.89, 6, 0.13, 2.5)
+
+  // снег в три слоя глубины
+  function dot(x, y, r, a) {
+    dc.setFillColor(new Color("#FFFFFF", a))
+    dc.fillEllipse(new Rect(x - r, y - r, r * 2, r * 2))
+  }
+  function soft(x, y, r, a) { // крупная «размытая» снежинка близко к камере
+    for (let i = 5; i >= 1; i--) dot(x, y, r * (0.45 + i * 0.22), a * 0.2)
+    dot(x, y, r * 0.45, a)
+  }
+  function crystal(x, y, r, a) { // шестилучевая снежинка
+    const p = new Path()
+    for (let k = 0; k < 6; k++) {
+      const ang = k * Math.PI / 3
+      p.move(new Point(x, y))
+      p.addLine(new Point(x + r * Math.cos(ang), y + r * Math.sin(ang)))
+      const bx = x + r * 0.6 * Math.cos(ang), by = y + r * 0.6 * Math.sin(ang)
+      for (const s of [-1, 1]) {
+        const b = ang + s * 0.6
+        p.move(new Point(bx, by))
+        p.addLine(new Point(bx + r * 0.32 * Math.cos(b), by + r * 0.32 * Math.sin(b)))
+      }
     }
-    const n = (f && f.until <= Date.now() && f.n >= 5 ? 0 : (f ? f.n : 0)) + 1;
-    failures.set(ip, { n, until: n >= 5 ? Date.now() + 10 * 60 * 1000 : 0 });
-    await new Promise(r => setTimeout(r, 800));
-    return json(res, 403, { error: 'Неверный пароль' });
+    dc.addPath(p)
+    dc.setStrokeColor(new Color("#FFFFFF", a))
+    dc.setLineWidth(1.1)
+    dc.strokePath()
   }
+  const k = (W * H) / (360 * 170)
+  for (let i = 0; i < 90 * k; i++) dot(rnd(0, W), rnd(0, H), rnd(0.5, 1.1), rnd(0.25, 0.5))   // дальний
+  for (let i = 0; i < 30 * k; i++) dot(rnd(0, W), rnd(0, H), rnd(1.4, 2.2), rnd(0.6, 0.85))  // средний
+  for (let i = 0; i < 4 * k; i++) crystal(rnd(0, W), rnd(H * 0.25, H), rnd(4, 7), rnd(0.45, 0.7))
+  for (let i = 0; i < 7 * k; i++) soft(rnd(0, W), rnd(H * 0.2, H), rnd(4, 8), rnd(0.3, 0.55)) // ближний
 
-  if (p === '/api/check') return json(res, 200, { ok: sessions.has(body.session || '') });
-
-  const me = byToken.get(body.token || '');
-  if (!me) return json(res, 401, { error: 'unknown client' });
-
-  if (p === '/api/signal') {
-    const target = clients.get(String(body.to || ''));
-    if (!target) return json(res, 404, { error: 'gone' });
-    // Зрители говорят только с ведущими; ведущие — с кем угодно.
-    if (target === me || (me.role !== 'host' && target.role !== 'host')) return json(res, 403, { error: 'forbidden' });
-    send(target, 'signal', { from: me.id, data: body.data });
-    return json(res, 200, { ok: true });
+  // снежная шапка сверху
+  const capBase = 11
+  const drips = [0.1, 0.27, 0.46, 0.63, 0.81, 0.95].map(f => [W * f + rnd(-8, 8), rnd(3, 8)])
+  const edge = x => capBase + 2.2 * Math.sin(x / 17) + 1.5 * Math.sin(x / 7 + 1) +
+    drips.reduce((s, d) => s + d[1] * Math.exp(-Math.pow((x - d[0]) / 4.5, 2)), 0)
+  function capPath(dy) {
+    const p = new Path()
+    p.move(new Point(0, 0))
+    p.addLine(new Point(W, 0))
+    for (let x = W; x >= 0; x -= 2) p.addLine(new Point(x, edge(x) + dy))
+    p.closeSubpath()
+    return p
   }
+  dc.addPath(capPath(3)); dc.setFillColor(new Color("#050A26", 0.35)); dc.fillPath() // тень
+  dc.addPath(capPath(0)); dc.setFillColor(new Color("#BFCDF3")); dc.fillPath()       // голубой край
+  dc.addPath(capPath(-2.5)); dc.setFillColor(new Color("#FFFFFF")); dc.fillPath()    // снег
 
-  if (p === '/api/chat') {
-    const text = clean(body.text, 300);
-    if (!text) return json(res, 400, { error: 'Пустое сообщение' });
-    const now = Date.now();
-    if (now - (me.lastChat || 0) < 1500) return json(res, 429, { error: 'Не так быстро' });
-    me.lastChat = now;
-    const host = me.role === 'host';
-    const msg = { id: ++chatSeq, host, name: host ? me.name : (clean(body.name, 30) || 'Зритель'), text, t: now };
-    chat.push(msg);
-    if (chat.length > 100) chat.shift();
-    for (const c of clients.values()) send(c, 'chat', msg);
-    return json(res, 200, { ok: true });
+  // гирлянда
+  const gy = capBase + 5, span = W / 4
+  const wy = x => gy + 5 * Math.sin(Math.PI * ((x % span) / span))
+  const wp = new Path()
+  wp.move(new Point(0, wy(0)))
+  for (let x = 2; x <= W; x += 2) wp.addLine(new Point(x, wy(x)))
+  dc.addPath(wp)
+  dc.setStrokeColor(new Color("#2E3B2C"))
+  dc.setLineWidth(1.2)
+  dc.strokePath()
+  const cols = ["#FF5D6C", "#FFD36B", "#6BD6FF", "#7DFF9A", "#FF9DE2"]
+  const nb = Math.round(W / 28)
+  for (let i = 0; i < nb; i++) {
+    const x = (i + 0.5) * W / nb, y = wy(x) + 4, c = cols[i % cols.length]
+    for (const g of [[8, 0.1], [5.5, 0.2], [4, 0.35]]) {
+      dc.setFillColor(new Color(c, g[1]))
+      dc.fillEllipse(new Rect(x - g[0], y - g[0], g[0] * 2, g[0] * 2))
+    }
+    dc.setFillColor(new Color(c)); dc.fillEllipse(new Rect(x - 2.4, y - 3.2, 4.8, 6.4))
+    dc.setFillColor(new Color("#FFFFFF", 0.7)); dc.fillEllipse(new Rect(x - 1.2, y - 2.4, 1.4, 1.8))
+    dc.setFillColor(new Color("#2E3B2C")); dc.fillRect(new Rect(x - 1.3, y - 4.8, 2.6, 1.8))
   }
-
-  if (p === '/api/react') {
-    const e = REACTIONS.includes(body.e) ? body.e : null;
-    if (!e) return json(res, 400, { error: 'bad reaction' });
-    const now = Date.now();
-    // Не больше 10 реакций за 2 секунды от одного человека.
-    if (!me.rb || now - me.rb.t > 2000) me.rb = { t: now, n: 0 };
-    if (++me.rb.n > 10) return json(res, 429, { error: 'Не так быстро' });
-    likes++;
-    reactBuf.push(e);
-    if (!reactTimer) reactTimer = setTimeout(flushReacts, 250);
-    return json(res, 200, { ok: true });
-  }
-
-  if (p === '/api/vote') {
-    if (!poll || !poll.open || Number(body.poll) !== poll.id) return json(res, 400, { error: 'Опрос уже закончился' });
-    const i = Number(body.i);
-    if (!Number.isInteger(i) || i < 0 || i >= poll.options.length) return json(res, 400, { error: 'bad option' });
-    const voter = clean(body.voter, 40) || me.id;
-    if (poll.voters.has(voter)) return json(res, 200, { ok: true, already: true });
-    poll.voters.set(voter, i);
-    poll.options[i].n++;
-    pushPoll();
-    return json(res, 200, { ok: true });
-  }
-
-  // Дальше — только для ведущих.
-  if (me.role !== 'host') return json(res, 403, { error: 'forbidden' });
-
-  if (p === '/api/chat-delete') {
-    const id = Number(body.id);
-    const i = chat.findIndex(m => m.id === id);
-    if (i >= 0) chat.splice(i, 1);
-    for (const c of clients.values()) send(c, 'chat-delete', { id });
-    if (pin && pin.id === id) { pin = null; broadcast('pin', { pin }); }
-    return json(res, 200, { ok: true });
-  }
-
-  if (p === '/api/pin') {
-    const m = body.id == null ? null : chat.find(x => x.id === Number(body.id));
-    pin = m ? { id: m.id, name: m.name, host: m.host, text: m.text } : null;
-    broadcast('pin', { pin });
-    return json(res, 200, { ok: true });
-  }
-
-  if (p === '/api/poll') {
-    const q = clean(body.q, 120);
-    const options = (Array.isArray(body.options) ? body.options : []).map(x => clean(x, 60)).filter(Boolean).slice(0, 4);
-    if (!q || options.length < 2) return json(res, 400, { error: 'Нужен вопрос и минимум два варианта' });
-    poll = { id: ++pollSeq, q, open: true, options: options.map(t => ({ t, n: 0 })), voters: new Map() };
-    pushPoll(true);
-    return json(res, 200, { ok: true });
-  }
-
-  if (p === '/api/poll-end') {
-    if (poll) { poll.open = false; pushPoll(true); }
-    return json(res, 200, { ok: true });
-  }
-
-  if (p === '/api/poll-clear') {
-    poll = null; pushPoll(true);
-    return json(res, 200, { ok: true });
-  }
-
-  // Режим «экран + лицо»: зрители показывают камеру ведущего маленьким окном поверх экрана.
-  if (p === '/api/layout') {
-    me.pip = !!body.pip;
-    pushStatus();
-    return json(res, 200, { ok: true });
-  }
-
-  if (p === '/api/disco') {
-    disco = body.on ? { on: true, by: me.device || me.id } : { on: false, by: '' };
-    broadcast('disco', disco);
-    return json(res, 200, { ok: true });
-  }
-
-  if (p === '/api/name') {
-    me.name = clean(body.name, 30);
-    pushStatus();
-    return json(res, 200, { ok: true });
-  }
-
-  if (p === '/api/live') {
-    const on = !!body.live;
-    if (on && liveHosts().length === 0) likes = 0; // новый эфир — лайки с нуля
-    if (on && !me.live) me.since = Date.now();
-    me.live = on;
-    if (!on) me.since = null;
-    // Ведущий сам подключается ко всем, кто сейчас на сайте: зрителям и второму ведущему.
-    if (on) send(me, 'viewers', { ids: all().filter(c => c !== me).map(c => c.id) });
-    pushStatus();
-    return json(res, 200, { ok: true });
-  }
-
-  json(res, 404, { error: 'not found' });
+  return dc.getImage()
 }
 
-// ---------- статика ----------
-function serveStatic(res, file) {
-  if (!Object.prototype.hasOwnProperty.call(FILES, file)) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Не найдено'); }
-  const ext = path.extname(file);
-  let out = FILES[file];
-  if (ext === '.html') {
-    const safe = SITE_TITLE.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    out = out.replaceAll('{{TITLE}}', safe);
+// ---------- Помощники ----------
+const WHITE = Color.white(), SOFT = new Color("#C9D3F5"), GOLD = new Color("#FFD36B")
+function txt(stack, s, font, color, shadow) {
+  const t = stack.addText(s)
+  t.font = font
+  t.textColor = color
+  t.lineLimit = 1
+  t.minimumScaleFactor = 0.6
+  if (shadow) {
+    t.shadowColor = new Color("#000022", 0.5)
+    t.shadowRadius = 4
+    t.shadowOffset = new Point(0, 1)
   }
-  res.writeHead(200, { 'Content-Type': TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
-  res.end(out);
+  return t
+}
+function icon(stack, name, size, tint) {
+  const im = stack.addImage(symImg(name, size))
+  im.imageSize = new Size(size, size)
+  im.tintColor = new Color(tint)
+  return im
+}
+function centered(parent) {
+  const s = parent.addStack()
+  s.layoutHorizontally()
+  s.addSpacer()
+  return s
+}
+const sign = n => { const r = Math.round(n); return (r > 0 ? "+" : "") + r }
+const pad = n => ("0" + n).slice(-2)
+const hhmm = d => pad(d.getHours()) + ":" + pad(d.getMinutes())
+const DN = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"]
+function dayName(s, i) {
+  if (i === 1) return "Завтра"
+  const p = s.split("-").map(Number)
+  return DN[new Date(p[0], p[1] - 1, p[2]).getDay()]
+}
+function newYearText(short) {
+  const n = new Date()
+  if (n.getMonth() === 0 && n.getDate() <= 7) return "🎉 С Новым годом!"
+  const today = new Date(n.getFullYear(), n.getMonth(), n.getDate())
+  const days = Math.round((new Date(n.getFullYear() + 1, 0, 1) - today) / 864e5)
+  return short ? "🎄 " + days + " дн. до НГ" : "🎄 До Нового года: " + days + " дн."
 }
 
-http.createServer((req, res) => {
-  const url = new URL(req.url, 'http://x');
-  if (url.pathname.startsWith('/api/')) {
-    return api(req, res, url).catch(e => { console.error(e); if (!res.headersSent) json(res, 500, { error: 'server' }); });
+// ---------- Виджет ----------
+async function build() {
+  const fam = config.widgetFamily || "medium"
+  const small = fam === "small"
+  const sizes = { small: [170, 170], medium: [360, 170], large: [360, 376] }
+  const WH = sizes[fam] || sizes.medium
+  const data = await getWeather()
+  const isDay = data ? data.current.is_day === 1 : false
+
+  const w = new ListWidget()
+  w.backgroundImage = drawBackground(WH[0], WH[1], isDay)
+  w.setPadding(32, 16, 10, 16)
+  w.refreshAfterDate = new Date(Date.now() + REFRESH_MIN * 60000)
+
+  if (!data) {
+    txt(w, PLACE, Font.semiboldSystemFont(13), SOFT)
+    w.addSpacer(6)
+    txt(w, "Нет интернета", Font.boldSystemFont(18), WHITE)
+    txt(w, "Погода появится, когда будет связь", Font.systemFont(11), SOFT)
+    w.addSpacer()
+    txt(w, newYearText(small), Font.semiboldSystemFont(11), GOLD)
+    return w
   }
-  if (url.pathname === '/') return serveStatic(res, 'index.html');
-  if (url.pathname === '/favicon.ico') { res.writeHead(204); return res.end(); }
-  if (url.pathname === '/studio') return serveStatic(res, 'studio.html');
-  if (/^\/[\w.-]+\.(css|js|svg)$/.test(url.pathname)) return serveStatic(res, url.pathname.slice(1));
-  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Не найдено');
-}).listen(PORT, () => {
-  console.log(`Эфир запущен: http://localhost:${PORT}  (студия: /studio)`);
-});
+
+  const c = data.current, d = data.daily, now = wx(c.weather_code, isDay)
+
+  if (small) {
+    txt(w, "Лиманка", Font.semiboldSystemFont(12), SOFT)
+    const r = w.addStack()
+    r.centerAlignContent()
+    txt(r, sign(c.temperature_2m) + "°", Font.heavyRoundedSystemFont(36), WHITE, true)
+    r.addSpacer()
+    icon(r, now.sym, 30, now.tint)
+    txt(w, now.text, Font.semiboldSystemFont(13), WHITE)
+    txt(w, "Ощущ. " + sign(c.apparent_temperature) + "° · " + Math.round(c.wind_speed_10m) + " м/с", Font.mediumSystemFont(11), SOFT)
+    w.addSpacer()
+    txt(w, newYearText(true), Font.semiboldSystemFont(11), GOLD)
+    return w
+  }
+
+  const row = w.addStack()
+  row.layoutHorizontally()
+  row.topAlignContent()
+
+  const L = row.addStack()
+  L.layoutVertically()
+  txt(L, "📍 " + PLACE, Font.semiboldSystemFont(12), SOFT)
+  txt(L, sign(c.temperature_2m) + "°", Font.heavyRoundedSystemFont(44), WHITE, true)
+  txt(L, now.text, Font.semiboldSystemFont(14), WHITE)
+  txt(L, "Ощущ. " + sign(c.apparent_temperature) + "° · " + Math.round(c.wind_speed_10m) + " м/с · " +
+    Math.round(c.relative_humidity_2m) + "%", Font.mediumSystemFont(11), SOFT)
+
+  row.addSpacer()
+
+  const R = row.addStack()
+  R.layoutVertically()
+  const ir = centered(R)
+  icon(ir, now.sym, 40, now.tint)
+  ir.addSpacer(6)
+  R.addSpacer(6)
+  const days = R.addStack()
+  days.layoutHorizontally()
+  days.spacing = 6
+  for (let i = 1; i <= 3; i++) {
+    const k = wx(d.weather_code[i], true)
+    const col = days.addStack()
+    col.layoutVertically()
+    col.size = new Size(44, 0)
+    let s = centered(col); txt(s, dayName(d.time[i], i), Font.mediumSystemFont(10), SOFT); s.addSpacer()
+    col.addSpacer(2)
+    s = centered(col); icon(s, k.sym, 18, k.tint); s.addSpacer()
+    col.addSpacer(2)
+    s = centered(col); txt(s, sign(d.temperature_2m_max[i]) + "°/" + sign(d.temperature_2m_min[i]) + "°", Font.semiboldSystemFont(10), WHITE); s.addSpacer()
+  }
+
+  w.addSpacer()
+  const b = w.addStack()
+  b.centerAlignContent()
+  txt(b, newYearText(false), Font.semiboldSystemFont(11), GOLD)
+  b.addSpacer()
+  txt(b, (data.offline ? "офлайн · " : "") + hhmm(new Date(data.savedAt || Date.now())), Font.systemFont(10), SOFT)
+  return w
+}
+
+const widget = await build()
+if (config.runsInWidget) {
+  Script.setWidget(widget)
+} else {
+  await widget.presentMedium()
+}
+Script.complete()
